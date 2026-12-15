@@ -1,9 +1,15 @@
 /* eslint-disable react/no-unknown-property */
 import { type ThreeEvent, useFrame } from '@react-three/fiber';
-import { useMemo, useRef } from 'react';
+import { useEffect, useMemo, useRef } from 'react';
 import * as THREE from 'three';
 
-import type { InventoryItem, StorageUnit, StorageUnitKind } from '@/domain/storage';
+import {
+  type InventoryItem,
+  type StorageUnit,
+  type StorageUnitKind,
+  UNIT_PRESETS,
+} from '@/domain/storage';
+import { useStorageModelClone } from './ModelAssets';
 
 export type StorageUnitMeshProps = {
   unit: StorageUnit;
@@ -11,6 +17,9 @@ export type StorageUnitMeshProps = {
   selected: boolean;
   highlightedShelfLevels: number[];
   onSelect: (unitId: string) => void;
+  useGlbModels?: boolean;
+  isDragging?: boolean;
+  onPointerDownUnit?: (unitId: string) => void;
 };
 
 type CargoBoxSpec = {
@@ -27,9 +36,49 @@ type PulsingStandardMaterialProps = {
   baseIntensity: number;
   roughness: number;
   metalness: number;
+  transparent?: boolean;
+  opacity?: number;
+  depthWrite?: boolean;
 };
 
 const CARGO_PALETTE = ['#D97706', '#EAB308', '#CA8A04', '#F59E0B'] as const;
+const TOTE_MODEL_SIZE = { x: 0.36, y: 0.24, z: 0.32 } as const;
+const DRAG_DIM_OPACITY = 0.45;
+
+function cloneGroupWithOpacity(source: THREE.Group, opacity: number): THREE.Group {
+  const clone = source.clone(true);
+  clone.traverse((obj) => {
+    if (!(obj instanceof THREE.Mesh)) return;
+    if (Array.isArray(obj.material)) {
+      obj.material = obj.material.map((mat) => {
+        const clonedMat = mat.clone();
+        clonedMat.transparent = true;
+        clonedMat.opacity = opacity;
+        return clonedMat;
+      });
+    } else if (obj.material) {
+      const clonedMat = obj.material.clone();
+      clonedMat.transparent = true;
+      clonedMat.opacity = opacity;
+      obj.material = clonedMat;
+    }
+  });
+  return clone;
+}
+
+function disposeClonedGroupMaterials(group: THREE.Group | null): void {
+  if (!group) return;
+  group.traverse((obj) => {
+    if (!(obj instanceof THREE.Mesh)) return;
+    if (Array.isArray(obj.material)) {
+      for (const mat of obj.material) {
+        mat.dispose();
+      }
+    } else if (obj.material) {
+      obj.material.dispose();
+    }
+  });
+}
 
 function PulsingStandardMaterial({
   color,
@@ -37,6 +86,9 @@ function PulsingStandardMaterial({
   baseIntensity,
   roughness,
   metalness,
+  transparent = false,
+  opacity = 1,
+  depthWrite = true,
 }: PulsingStandardMaterialProps) {
   const materialRef = useRef<THREE.MeshStandardMaterial>(null);
 
@@ -54,6 +106,9 @@ function PulsingStandardMaterial({
       emissiveIntensity={baseIntensity}
       roughness={roughness}
       metalness={metalness}
+      transparent={transparent}
+      opacity={opacity}
+      depthWrite={depthWrite}
     />
   );
 }
@@ -135,8 +190,9 @@ function buildCargoBoxes(
 }
 
 /**
- * Renders a low-poly procedural 3D storage unit (rack, shelf, pallet, or bin),
- * its checked-in cargo boxes, selection footprint, and pulsing pick highlights.
+ * Renders a 3D storage unit (Blender GLB model when loaded, with seamless
+ * low-poly procedural fallback), its cargo totes/boxes, selection footprint,
+ * and pulsing pick highlights.
  */
 export function StorageUnitMesh({
   unit,
@@ -144,10 +200,31 @@ export function StorageUnitMesh({
   selected,
   highlightedShelfLevels,
   onSelect,
+  useGlbModels = true,
+  isDragging = false,
+  onPointerDownUnit,
 }: StorageUnitMeshProps) {
   const { x: w, y: h, z: d } = unit.dimensions;
   const levels = Math.max(1, unit.shelfLevels);
   const rotationY = (unit.rotationDeg * Math.PI) / 180;
+
+  const unitModel = useStorageModelClone(unit.kind, useGlbModels);
+  const toteModel = useStorageModelClone('tote', useGlbModels);
+
+  const dimmedUnitModel = useMemo(() => {
+    if (!unitModel || !useGlbModels || !isDragging) {
+      return null;
+    }
+    return cloneGroupWithOpacity(unitModel, DRAG_DIM_OPACITY);
+  }, [unitModel, useGlbModels, isDragging]);
+
+  useEffect(() => {
+    return () => {
+      disposeClonedGroupMaterials(dimmedUnitModel);
+    };
+  }, [dimmedUnitModel]);
+
+  const activeUnitModel = useGlbModels ? (isDragging ? dimmedUnitModel : unitModel) : null;
 
   const highlightedSet = useMemo(
     () => new Set(highlightedShelfLevels),
@@ -164,10 +241,72 @@ export function StorageUnitMesh({
     [unit, items, shelfYs, highlightedSet]
   );
 
+  const toteClones = useMemo(() => {
+    if (!toteModel || !useGlbModels) {
+      return null;
+    }
+    return cargoBoxes.map(() =>
+      isDragging ? cloneGroupWithOpacity(toteModel, DRAG_DIM_OPACITY) : toteModel.clone(true)
+    );
+  }, [toteModel, useGlbModels, cargoBoxes, isDragging]);
+
+  useEffect(() => {
+    if (!toteClones || !isDragging) {
+      return;
+    }
+    return () => {
+      for (const clone of toteClones) {
+        disposeClonedGroupMaterials(clone);
+      }
+    };
+  }, [toteClones, isDragging]);
+
+  const presetDims = UNIT_PRESETS[unit.kind].dimensions;
+  const modelScale: [number, number, number] = [
+    w / presetDims.x,
+    h / presetDims.y,
+    d / presetDims.z,
+  ];
+
+  const highlightedPlateYs = useMemo(() => {
+    if (highlightedSet.size === 0) {
+      return [];
+    }
+    const entries: { level: number; y: number }[] = [];
+    for (const rawLevel of highlightedSet) {
+      const clampedLevel = Math.max(1, Math.min(levels, Math.round(rawLevel)));
+      if (entries.some((entry) => entry.level === clampedLevel)) {
+        continue;
+      }
+      entries.push({ level: clampedLevel, y: shelfYs[clampedLevel - 1] + 0.014 });
+    }
+    return entries;
+  }, [highlightedSet, levels, shelfYs]);
+
   const handleClick = (event: ThreeEvent<MouseEvent>) => {
     event.stopPropagation();
     onSelect(unit.id);
   };
+
+  const handlePointerDown = (event: ThreeEvent<PointerEvent>) => {
+    if (!onPointerDownUnit) {
+      return;
+    }
+    event.stopPropagation();
+    onPointerDownUnit(unit.id);
+  };
+
+  const opacity = isDragging ? DRAG_DIM_OPACITY : 1;
+
+  const renderSolidMaterial = (color: string, roughness: number, metalness: number) => (
+    <meshStandardMaterial
+      color={color}
+      roughness={roughness}
+      metalness={metalness}
+      transparent={isDragging}
+      opacity={opacity}
+    />
+  );
 
   const renderSurfaceMaterial = (
     baseColor: string,
@@ -183,13 +322,37 @@ export function StorageUnitMesh({
           baseIntensity={0.65}
           roughness={roughness}
           metalness={metalness}
+          transparent={isDragging}
+          opacity={opacity}
         />
       );
     }
-    return <meshStandardMaterial color={baseColor} roughness={roughness} metalness={metalness} />;
+    return renderSolidMaterial(baseColor, roughness, metalness);
   };
 
   const renderStructure = () => {
+    if (activeUnitModel !== null) {
+      return (
+        <>
+          <primitive object={activeUnitModel} scale={modelScale} />
+          {highlightedPlateYs.map(({ level, y }) => (
+            <mesh key={`glb-highlight-${level}`} position={[0, y, 0]}>
+              <boxGeometry args={[w + 0.02, 0.026, d + 0.02]} />
+              <PulsingStandardMaterial
+                color="#FBBF24"
+                emissiveColor="#FBBF24"
+                baseIntensity={0.85}
+                roughness={0.3}
+                metalness={0.15}
+                transparent
+                opacity={isDragging ? 0.42 : 0.82}
+              />
+            </mesh>
+          ))}
+        </>
+      );
+    }
+
     if (unit.kind === 'rack') {
       const postW = Math.min(0.06, w * 0.1, d * 0.1);
       const postOffsetX = w / 2 - postW / 2;
@@ -207,7 +370,7 @@ export function StorageUnitMesh({
           ].map(([px, pz], idx) => (
             <mesh key={`post-${idx}`} position={[px, h / 2, pz]}>
               <boxGeometry args={[postW, h, postW]} />
-              <meshStandardMaterial color="#475569" roughness={0.45} metalness={0.55} />
+              {renderSolidMaterial('#475569', 0.45, 0.55)}
             </mesh>
           ))}
 
@@ -234,15 +397,15 @@ export function StorageUnitMesh({
         <>
           <mesh position={[-(w / 2 - panelT / 2), h / 2, 0]}>
             <boxGeometry args={[panelT, h, d]} />
-            <meshStandardMaterial color="#059669" roughness={0.65} metalness={0.1} />
+            {renderSolidMaterial('#059669', 0.65, 0.1)}
           </mesh>
           <mesh position={[w / 2 - panelT / 2, h / 2, 0]}>
             <boxGeometry args={[panelT, h, d]} />
-            <meshStandardMaterial color="#059669" roughness={0.65} metalness={0.1} />
+            {renderSolidMaterial('#059669', 0.65, 0.1)}
           </mesh>
           <mesh position={[0, h / 2, -(d / 2 - panelT / 2)]}>
             <boxGeometry args={[innerW, h, panelT]} />
-            <meshStandardMaterial color="#047857" roughness={0.7} metalness={0.1} />
+            {renderSolidMaterial('#047857', 0.7, 0.1)}
           </mesh>
 
           {shelfYs.map((sy, idx) => {
@@ -273,7 +436,7 @@ export function StorageUnitMesh({
           {[-runnerOffsetX, 0, runnerOffsetX].map((rx, idx) => (
             <mesh key={`runner-${idx}`} position={[rx, runnerH / 2, 0]}>
               <boxGeometry args={[runnerW, runnerH, d]} />
-              <meshStandardMaterial color="#92400E" roughness={0.85} metalness={0.05} />
+              {renderSolidMaterial('#92400E', 0.85, 0.05)}
             </mesh>
           ))}
 
@@ -305,35 +468,35 @@ export function StorageUnitMesh({
         </mesh>
         <mesh position={[-(w / 2 - wallT / 2), wallT + wallH / 2, 0]}>
           <boxGeometry args={[wallT, wallH, d]} />
-          <meshStandardMaterial color="#7C3AED" roughness={0.5} metalness={0.1} />
+          {renderSolidMaterial('#7C3AED', 0.5, 0.1)}
         </mesh>
         <mesh position={[w / 2 - wallT / 2, wallT + wallH / 2, 0]}>
           <boxGeometry args={[wallT, wallH, d]} />
-          <meshStandardMaterial color="#7C3AED" roughness={0.5} metalness={0.1} />
+          {renderSolidMaterial('#7C3AED', 0.5, 0.1)}
         </mesh>
         <mesh position={[0, wallT + wallH / 2, -(d / 2 - wallT / 2)]}>
           <boxGeometry args={[w - wallT * 2, wallH, wallT]} />
-          <meshStandardMaterial color="#7C3AED" roughness={0.5} metalness={0.1} />
+          {renderSolidMaterial('#7C3AED', 0.5, 0.1)}
         </mesh>
         <mesh position={[0, wallT + wallH / 2, d / 2 - wallT / 2]}>
           <boxGeometry args={[w - wallT * 2, wallH, wallT]} />
-          <meshStandardMaterial color="#7C3AED" roughness={0.5} metalness={0.1} />
+          {renderSolidMaterial('#7C3AED', 0.5, 0.1)}
         </mesh>
         <mesh position={[0, h - rimH / 2, -(d / 2)]}>
           <boxGeometry args={[w + rimT, rimH, rimT]} />
-          <meshStandardMaterial color={isHighlighted ? '#FBBF24' : '#A78BFA'} roughness={0.35} metalness={0.2} />
+          {renderSolidMaterial(isHighlighted ? '#FBBF24' : '#A78BFA', 0.35, 0.2)}
         </mesh>
         <mesh position={[0, h - rimH / 2, d / 2]}>
           <boxGeometry args={[w + rimT, rimH, rimT]} />
-          <meshStandardMaterial color={isHighlighted ? '#FBBF24' : '#A78BFA'} roughness={0.35} metalness={0.2} />
+          {renderSolidMaterial(isHighlighted ? '#FBBF24' : '#A78BFA', 0.35, 0.2)}
         </mesh>
         <mesh position={[-(w / 2), h - rimH / 2, 0]}>
           <boxGeometry args={[rimT, rimH, d + rimT]} />
-          <meshStandardMaterial color={isHighlighted ? '#FBBF24' : '#A78BFA'} roughness={0.35} metalness={0.2} />
+          {renderSolidMaterial(isHighlighted ? '#FBBF24' : '#A78BFA', 0.35, 0.2)}
         </mesh>
         <mesh position={[w / 2, h - rimH / 2, 0]}>
           <boxGeometry args={[rimT, rimH, d + rimT]} />
-          <meshStandardMaterial color={isHighlighted ? '#FBBF24' : '#A78BFA'} roughness={0.35} metalness={0.2} />
+          {renderSolidMaterial(isHighlighted ? '#FBBF24' : '#A78BFA', 0.35, 0.2)}
         </mesh>
       </>
     );
@@ -345,28 +508,67 @@ export function StorageUnitMesh({
 
   return (
     <group
-      position={[unit.position.x, 0, unit.position.z]}
+      position={[unit.position.x, isDragging ? 0.08 : 0, unit.position.z]}
       rotation={[0, rotationY, 0]}
       onClick={handleClick}
+      onPointerDown={handlePointerDown}
     >
       {renderStructure()}
 
-      {cargoBoxes.map((box) => (
-        <mesh key={box.key} position={box.position}>
-          <boxGeometry args={box.size} />
-          {box.highlighted ? (
-            <PulsingStandardMaterial
-              color="#FBBF24"
-              emissiveColor="#FBBF24"
-              baseIntensity={0.75}
-              roughness={0.65}
-              metalness={0.08}
-            />
-          ) : (
-            <meshStandardMaterial color={box.color} roughness={0.65} metalness={0.08} />
-          )}
-        </mesh>
-      ))}
+      {toteClones
+        ? cargoBoxes.map((box, idx) => {
+            const deckTopY = box.position[1] - box.size[1] / 2;
+            const toteScale: [number, number, number] = [
+              box.size[0] / TOTE_MODEL_SIZE.x,
+              box.size[1] / TOTE_MODEL_SIZE.y,
+              box.size[2] / TOTE_MODEL_SIZE.z,
+            ];
+
+            return (
+              <group key={box.key}>
+                <primitive
+                  object={toteClones[idx]}
+                  position={[box.position[0], deckTopY, box.position[2]]}
+                  scale={toteScale}
+                />
+                {box.highlighted && (
+                  <mesh position={box.position}>
+                    <boxGeometry
+                      args={[box.size[0] + 0.032, box.size[1] + 0.032, box.size[2] + 0.032]}
+                    />
+                    <PulsingStandardMaterial
+                      color="#FBBF24"
+                      emissiveColor="#FBBF24"
+                      baseIntensity={0.8}
+                      roughness={0.35}
+                      metalness={0.1}
+                      transparent
+                      opacity={isDragging ? 0.28 : 0.42}
+                      depthWrite={false}
+                    />
+                  </mesh>
+                )}
+              </group>
+            );
+          })
+        : cargoBoxes.map((box) => (
+            <mesh key={box.key} position={box.position}>
+              <boxGeometry args={box.size} />
+              {box.highlighted ? (
+                <PulsingStandardMaterial
+                  color="#FBBF24"
+                  emissiveColor="#FBBF24"
+                  baseIntensity={0.75}
+                  roughness={0.65}
+                  metalness={0.08}
+                  transparent={isDragging}
+                  opacity={opacity}
+                />
+              ) : (
+                renderSolidMaterial(box.color, 0.65, 0.08)
+              )}
+            </mesh>
+          ))}
 
       {selected && (
         <group position={[0, 0.012, 0]}>

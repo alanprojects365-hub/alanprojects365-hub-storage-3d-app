@@ -1,11 +1,12 @@
 import { useRouter } from 'expo-router';
-import { useMemo, useSyncExternalStore } from 'react';
+import { useMemo, useState, useSyncExternalStore } from 'react';
 import {
   Platform,
   Pressable,
   ScrollView,
   StyleSheet,
   Text,
+  TextInput,
   useColorScheme,
   useWindowDimensions,
   View,
@@ -112,6 +113,10 @@ function formatUnitCount(count: number): string {
   return `${count} ${count === 1 ? 'unit' : 'units'}`;
 }
 
+function formatRoomCount(count: number): string {
+  return `${count} ${count === 1 ? 'room' : 'rooms'}`;
+}
+
 function subscribeWindowResize(onStoreChange: () => void): () => void {
   if (typeof window === 'undefined') return () => {};
   window.addEventListener('resize', onStoreChange);
@@ -139,6 +144,8 @@ export default function StorageBuilderScreen() {
   const effectiveWidth = Platform.OS === 'web' ? webWidth : nativeWidth;
   const isWide = effectiveWidth >= 900;
 
+  const rooms = useStorageStore((s) => s.rooms);
+  const activeRoomId = useStorageStore((s) => s.activeRoomId);
   const room = useStorageStore((s) => s.room);
   const units = useStorageStore((s) => s.units);
   const inventory = useStorageStore((s) => s.inventory);
@@ -149,15 +156,70 @@ export default function StorageBuilderScreen() {
 
   const clearError = useStorageStore((s) => s.clearError);
   const selectUnit = useStorageStore((s) => s.selectUnit);
+  const switchRoom = useStorageStore((s) => s.switchRoom);
+  const createRoom = useStorageStore((s) => s.createRoom);
+  const renameRoom = useStorageStore((s) => s.renameRoom);
+  const deleteRoom = useStorageStore((s) => s.deleteRoom);
   const updateRoomDimensions = useStorageStore((s) => s.updateRoomDimensions);
   const addUnit = useStorageStore((s) => s.addUnit);
   const moveSelectedUnit = useStorageStore((s) => s.moveSelectedUnit);
+  const moveUnitToPosition = useStorageStore((s) => s.moveUnitToPosition);
   const rotateSelectedUnit = useStorageStore((s) => s.rotateSelectedUnit);
   const removeUnit = useStorageStore((s) => s.removeUnit);
   const setActivePickOrder = useStorageStore((s) => s.setActivePickOrder);
   const completeOrder = useStorageStore((s) => s.completeOrder);
   const resetDemoData = useStorageStore((s) => s.resetDemoData);
   const clearRoom = useStorageStore((s) => s.clearRoom);
+
+  const [isCreatingRoom, setIsCreatingRoom] = useState(false);
+  const [newRoomName, setNewRoomName] = useState('');
+  const [isRenamingRoom, setIsRenamingRoom] = useState(false);
+  const [renameDraft, setRenameDraft] = useState('');
+
+  const handleToggleCreateRoom = () => {
+    setIsRenamingRoom(false);
+    setIsCreatingRoom((prev) => {
+      if (prev) {
+        setNewRoomName('');
+      }
+      return !prev;
+    });
+  };
+
+  const handleCreateRoom = () => {
+    const created = createRoom(newRoomName);
+    if (created) {
+      setNewRoomName('');
+      setIsCreatingRoom(false);
+    }
+  };
+
+  const handleToggleRenameRoom = () => {
+    setIsCreatingRoom(false);
+    setIsRenamingRoom((prev) => {
+      if (!prev) {
+        setRenameDraft(room.name);
+      }
+      return !prev;
+    });
+  };
+
+  const handleConfirmRenameRoom = () => {
+    const ok = renameRoom(activeRoomId, renameDraft);
+    if (ok) {
+      setIsRenamingRoom(false);
+    }
+  };
+
+  const handleSwitchRoom = (roomId: string) => {
+    setIsRenamingRoom(false);
+    switchRoom(roomId);
+  };
+
+  const handleDeleteActiveRoom = () => {
+    setIsRenamingRoom(false);
+    deleteRoom(activeRoomId);
+  };
 
   const activePickOrder = useMemo(
     () => orders.find((o) => o.id === activePickOrderId && o.status !== 'completed'),
@@ -219,6 +281,7 @@ export default function StorageBuilderScreen() {
             selectedUnitId={selectedUnitId}
             highlightedSlots={highlightedSlots}
             onSelectUnit={selectUnit}
+            onMoveUnit={moveUnitToPosition}
           />
         </View>
 
@@ -236,6 +299,225 @@ export default function StorageBuilderScreen() {
             <Text style={[styles.screenSubtitle, { color: palette.textMuted }]}>
               {room.widthMeters}m × {room.depthMeters}m × {room.heightMeters}m · Grid {step}m
             </Text>
+          </View>
+
+          <View
+            style={[
+              styles.card,
+              { backgroundColor: palette.cardBg, borderColor: palette.border },
+            ]}>
+            <View style={styles.sectionHeader}>
+              <View style={styles.roomsTitleGroup}>
+                <Text style={[styles.sectionTitle, { color: palette.text }]}>Storage Rooms</Text>
+                <View
+                  style={[
+                    styles.badge,
+                    { backgroundColor: palette.subtleBg, borderColor: palette.border },
+                  ]}>
+                  <Text testID="room-count" style={[styles.badgeText, { color: palette.text }]}>
+                    {formatRoomCount(rooms.length)}
+                  </Text>
+                </View>
+              </View>
+
+              <Pressable
+                testID="add-room-btn"
+                onPress={handleToggleCreateRoom}
+                accessibilityRole="button"
+                style={({ pressed }) => [
+                  styles.secondarySmallBtn,
+                  {
+                    backgroundColor: isCreatingRoom ? palette.primaryBg : palette.subtleBg,
+                    borderColor: isCreatingRoom ? palette.primaryBg : palette.border,
+                  },
+                  pressed && styles.pressed,
+                ]}>
+                <Text
+                  style={[
+                    styles.secondarySmallBtnText,
+                    { color: isCreatingRoom ? palette.primaryText : palette.text },
+                  ]}>
+                  + New Room
+                </Text>
+              </Pressable>
+            </View>
+
+            <View style={styles.chipWrap}>
+              {rooms.map((ws) => {
+                const isActive = ws.room.id === activeRoomId;
+                return (
+                  <Pressable
+                    key={ws.room.id}
+                    testID={`room-chip-${ws.room.id}`}
+                    onPress={() => handleSwitchRoom(ws.room.id)}
+                    accessibilityRole="button"
+                    accessibilityState={{ selected: isActive }}
+                    style={({ pressed }) => [
+                      styles.roomChip,
+                      {
+                        backgroundColor: isActive ? palette.chipActiveBg : palette.subtleBg,
+                        borderColor: isActive ? palette.chipActiveBorder : palette.border,
+                      },
+                      pressed && styles.pressed,
+                    ]}>
+                    <Text
+                      style={[
+                        styles.roomChipText,
+                        { color: isActive ? palette.chipActiveBorder : palette.text },
+                      ]}>
+                      {ws.room.name} ({ws.units.length})
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+
+            {isCreatingRoom && (
+              <View style={styles.inlineRoomForm}>
+                <TextInput
+                  testID="new-room-name-input"
+                  value={newRoomName}
+                  onChangeText={(value) => {
+                    setNewRoomName(value);
+                    if (lastError) clearError();
+                  }}
+                  placeholder="Workshop or Basement"
+                  placeholderTextColor={palette.textMuted}
+                  autoCapitalize="words"
+                  style={[
+                    styles.inlineInput,
+                    {
+                      backgroundColor: palette.subtleBg,
+                      borderColor: palette.border,
+                      color: palette.text,
+                    },
+                  ]}
+                />
+                <View style={styles.inlineFormActions}>
+                  <Pressable
+                    testID="confirm-add-room-btn"
+                    onPress={handleCreateRoom}
+                    accessibilityRole="button"
+                    style={({ pressed }) => [
+                      styles.inlinePrimaryBtn,
+                      { backgroundColor: palette.primaryBg },
+                      pressed && styles.pressed,
+                    ]}>
+                    <Text style={[styles.inlinePrimaryBtnText, { color: palette.primaryText }]}>
+                      Create
+                    </Text>
+                  </Pressable>
+                  <Pressable
+                    onPress={() => {
+                      setNewRoomName('');
+                      setIsCreatingRoom(false);
+                    }}
+                    accessibilityRole="button"
+                    style={({ pressed }) => [
+                      styles.secondarySmallBtn,
+                      { borderColor: palette.border },
+                      pressed && styles.pressed,
+                    ]}>
+                    <Text style={[styles.secondarySmallBtnText, { color: palette.textMuted }]}>
+                      Cancel
+                    </Text>
+                  </Pressable>
+                </View>
+              </View>
+            )}
+
+            <View style={styles.roomActionsRow}>
+              <Pressable
+                testID="rename-room-btn"
+                onPress={handleToggleRenameRoom}
+                accessibilityRole="button"
+                style={({ pressed }) => [
+                  styles.secondarySmallBtn,
+                  {
+                    backgroundColor: isRenamingRoom ? palette.chipActiveBg : 'transparent',
+                    borderColor: isRenamingRoom ? palette.chipActiveBorder : palette.border,
+                  },
+                  pressed && styles.pressed,
+                ]}>
+                <Text
+                  style={[
+                    styles.secondarySmallBtnText,
+                    { color: isRenamingRoom ? palette.chipActiveBorder : palette.textMuted },
+                  ]}>
+                  Rename
+                </Text>
+              </Pressable>
+
+              {rooms.length > 1 && (
+                <Pressable
+                  testID="delete-room-btn"
+                  onPress={handleDeleteActiveRoom}
+                  accessibilityRole="button"
+                  style={({ pressed }) => [
+                    styles.secondarySmallBtn,
+                    {
+                      backgroundColor: palette.dangerBg,
+                      borderColor: palette.dangerBorder,
+                    },
+                    pressed && styles.pressed,
+                  ]}>
+                  <Text style={[styles.secondarySmallBtnText, { color: palette.dangerText }]}>
+                    Delete Room
+                  </Text>
+                </Pressable>
+              )}
+            </View>
+
+            {isRenamingRoom && (
+              <View style={styles.inlineRoomForm}>
+                <TextInput
+                  testID="rename-room-input"
+                  value={renameDraft}
+                  onChangeText={(value) => {
+                    setRenameDraft(value);
+                    if (lastError) clearError();
+                  }}
+                  placeholder="Room name"
+                  placeholderTextColor={palette.textMuted}
+                  autoCapitalize="words"
+                  style={[
+                    styles.inlineInput,
+                    {
+                      backgroundColor: palette.subtleBg,
+                      borderColor: palette.border,
+                      color: palette.text,
+                    },
+                  ]}
+                />
+                <View style={styles.inlineFormActions}>
+                  <Pressable
+                    testID="confirm-rename-room-btn"
+                    onPress={handleConfirmRenameRoom}
+                    accessibilityRole="button"
+                    style={({ pressed }) => [
+                      styles.inlinePrimaryBtn,
+                      { backgroundColor: palette.primaryBg },
+                      pressed && styles.pressed,
+                    ]}>
+                    <Text style={[styles.inlinePrimaryBtnText, { color: palette.primaryText }]}>
+                      Save
+                    </Text>
+                  </Pressable>
+                  <Pressable
+                    onPress={() => setIsRenamingRoom(false)}
+                    accessibilityRole="button"
+                    style={({ pressed }) => [
+                      styles.secondarySmallBtn,
+                      { borderColor: palette.border },
+                      pressed && styles.pressed,
+                    ]}>
+                    <Text style={[styles.secondarySmallBtnText, { color: palette.textMuted }]}>
+                      Cancel
+                    </Text>
+                  </Pressable>
+                </View>
+              </View>
+            )}
           </View>
 
           {activePickOrder && (
@@ -794,6 +1076,57 @@ const styles = StyleSheet.create({
   },
   sectionTitle: {
     fontSize: 15,
+    fontWeight: '700',
+  },
+  roomsTitleGroup: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    flexShrink: 1,
+  },
+  roomChip: {
+    minHeight: 32,
+    borderWidth: 1,
+    borderRadius: 999,
+    paddingHorizontal: 11,
+    paddingVertical: 5,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  roomChipText: {
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  roomActionsRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  inlineRoomForm: {
+    gap: 8,
+  },
+  inlineInput: {
+    borderWidth: 1,
+    borderRadius: 10,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    fontSize: 13,
+  },
+  inlineFormActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  inlinePrimaryBtn: {
+    minHeight: 30,
+    borderRadius: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 4,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  inlinePrimaryBtnText: {
+    fontSize: 12,
     fontWeight: '700',
   },
   helperText: {

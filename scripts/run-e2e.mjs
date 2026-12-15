@@ -61,7 +61,7 @@ function resolveFilePath(urlPath) {
   return path.join(distDir, 'index.html');
 }
 
-function startStaticServer() {
+function startStaticServer(requestedPort) {
   return new Promise((resolve, reject) => {
     const server = http.createServer((req, res) => {
       const filePath = resolveFilePath(req.url ?? '/');
@@ -77,12 +77,17 @@ function startStaticServer() {
     });
 
     server.on('error', reject);
-    server.listen(port, '127.0.0.1', () => resolve(server));
+    server.listen(requestedPort, '127.0.0.1', () => {
+      const addr = server.address();
+      const boundPort = typeof addr === 'object' && addr ? addr.port : requestedPort;
+      resolve({ server, url: `http://127.0.0.1:${boundPort}` });
+    });
   });
 }
 
 async function main() {
   let server = null;
+  let targetUrl = baseUrl;
   const reuseServer = !process.env.CI && (await isServerReachable(baseUrl));
 
   if (!reuseServer) {
@@ -100,7 +105,9 @@ async function main() {
       }
     }
 
-    server = await startStaticServer();
+    const started = await startStaticServer(process.env.PORT ? port : 0);
+    server = started.server;
+    targetUrl = started.url;
   }
 
   const playwrightCli = path.join(rootDir, 'node_modules', '@playwright', 'test', 'cli.js');
@@ -108,7 +115,7 @@ async function main() {
     const child = spawn(process.execPath, [playwrightCli, 'test', ...process.argv.slice(2)], {
       cwd: rootDir,
       stdio: 'inherit',
-      env: { ...process.env, PLAYWRIGHT_BASE_URL: baseUrl },
+      env: { ...process.env, PLAYWRIGHT_BASE_URL: targetUrl },
     });
     child.on('exit', (code) => resolve(code ?? 1));
     child.on('error', () => resolve(1));

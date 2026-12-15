@@ -4,6 +4,7 @@ import {
   checkInItem,
   createDefaultRoom,
   createOrderOut,
+  createRoomWorkspace,
   createStarterState,
   findFirstValidPlacement,
   fulfillOrderOut,
@@ -11,6 +12,7 @@ import {
   getHighlightedSlotsForOrder,
   isUnitWithinRoom,
   moveUnitByDelta,
+  placeUnitAtPosition,
   rotateUnit90,
   snapToGrid,
   UNIT_PRESETS,
@@ -506,5 +508,69 @@ describe('extended storage presets, placement helpers, and order-out helpers', (
         inventory,
       })
     ).toThrow(/insufficient stock/i);
+  });
+
+  it('places a unit at snapped floor coordinates and returns snappedPosition on collision or out-of-bounds', () => {
+    const valid = placeUnitAtPosition(rackA, 1.24, 0.76, [rackA], sampleRoom);
+    expect(valid.ok).toBe(true);
+    if (!valid.ok) return;
+    expect(valid.unit.position).toEqual({ x: 1, y: 0, z: 1 });
+
+    const neighbor: StorageUnit = {
+      ...rackA,
+      id: 'rack-neighbor',
+      position: { x: 1.5, y: 0, z: 0 },
+    };
+    const collided = placeUnitAtPosition(rackA, 1.1, 0.2, [rackA, neighbor], sampleRoom);
+    expect(collided).toEqual({
+      ok: false,
+      reason: 'collision',
+      collidingUnitId: 'rack-neighbor',
+      snappedPosition: { x: 1, y: 0, z: 0 },
+    });
+
+    const outOfBounds = placeUnitAtPosition(rackA, 2.74, -1.8, [rackA], sampleRoom);
+    expect(outOfBounds).toEqual({
+      ok: false,
+      reason: 'out_of_bounds',
+      snappedPosition: { x: 2.5, y: 0, z: -2 },
+    });
+  });
+
+  it('creates an empty room workspace with defaults and custom dimensions', () => {
+    const defaultWs = createRoomWorkspace({ id: 'room-2', name: 'Overflow Bay' });
+    expect(defaultWs).toEqual({
+      room: {
+        id: 'room-2',
+        name: 'Overflow Bay',
+        widthMeters: 6,
+        depthMeters: 4,
+        heightMeters: 3,
+        gridStepMeters: 0.5,
+      },
+      units: [],
+      inventory: [],
+      orders: [],
+    });
+
+    const customWs = createRoomWorkspace({
+      id: 'room-3',
+      name: 'Cold Room',
+      widthMeters: 8,
+      depthMeters: 5,
+      heightMeters: 3.5,
+      gridStepMeters: 0.25,
+    });
+    expect(customWs.room).toEqual({
+      id: 'room-3',
+      name: 'Cold Room',
+      widthMeters: 8,
+      depthMeters: 5,
+      heightMeters: 3.5,
+      gridStepMeters: 0.25,
+    });
+    expect(customWs.units).toEqual([]);
+    expect(customWs.inventory).toEqual([]);
+    expect(customWs.orders).toEqual([]);
   });
 });

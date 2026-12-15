@@ -59,6 +59,22 @@ export type HighlightedSlot = {
   shelfLevel: number;
 };
 
+export type RoomWorkspace = {
+  room: StorageRoom;
+  units: StorageUnit[];
+  inventory: InventoryItem[];
+  orders: StorageOrder[];
+};
+
+export type PlaceAtResult =
+  | { ok: true; unit: StorageUnit }
+  | {
+      ok: false;
+      reason: 'out_of_bounds' | 'collision';
+      collidingUnitId?: string;
+      snappedPosition: Vec3;
+    };
+
 export const UNIT_PRESETS: Record<
   StorageUnitKind,
   { labelPrefix: string; dimensions: Vec3; shelfLevels: number; color: string }
@@ -80,12 +96,30 @@ export function createDefaultRoom(): StorageRoom {
   };
 }
 
-export function createStarterState(): {
-  room: StorageRoom;
-  units: StorageUnit[];
-  inventory: InventoryItem[];
-  orders: StorageOrder[];
-} {
+export function createRoomWorkspace(params: {
+  id: string;
+  name: string;
+  widthMeters?: number;
+  depthMeters?: number;
+  heightMeters?: number;
+  gridStepMeters?: number;
+}): RoomWorkspace {
+  return {
+    room: {
+      id: params.id,
+      name: params.name,
+      widthMeters: params.widthMeters ?? 6,
+      depthMeters: params.depthMeters ?? 4,
+      heightMeters: params.heightMeters ?? 3,
+      gridStepMeters: params.gridStepMeters ?? 0.5,
+    },
+    units: [],
+    inventory: [],
+    orders: [],
+  };
+}
+
+export function createStarterState(): RoomWorkspace {
   const room = createDefaultRoom();
   const rackPreset = UNIT_PRESETS.rack;
 
@@ -226,6 +260,34 @@ export function rotateUnit90(
 ): UnitTransformResult {
   const nextRotation = ((unit.rotationDeg + 90) % 360) as StorageUnit['rotationDeg'];
   return validateUnitTransform({ ...unit, rotationDeg: nextRotation }, existingUnits, room);
+}
+
+export function placeUnitAtPosition(
+  unit: StorageUnit,
+  targetX: number,
+  targetZ: number,
+  existingUnits: StorageUnit[],
+  room: StorageRoom
+): PlaceAtResult {
+  const snappedPosition: Vec3 = {
+    x: snapToGrid(targetX, room.gridStepMeters),
+    y: unit.position.y,
+    z: snapToGrid(targetZ, room.gridStepMeters),
+  };
+  const candidate: StorageUnit = {
+    ...unit,
+    position: snappedPosition,
+  };
+
+  const placement = canPlaceUnit(candidate, existingUnits, room);
+  if (!placement.ok) {
+    return {
+      ...placement,
+      snappedPosition,
+    };
+  }
+
+  return { ok: true, unit: candidate };
 }
 
 export function moveUnitByDelta(

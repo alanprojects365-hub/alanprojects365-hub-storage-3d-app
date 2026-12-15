@@ -33,6 +33,7 @@ export default function CheckInScreen() {
   const isDark = scheme === 'dark';
   const colors = Colors[isDark ? 'dark' : 'light'];
 
+  const room = useStorageStore((state) => state.room);
   const units = useStorageStore((state) => state.units);
   const inventory = useStorageStore((state) => state.inventory);
   const selectedUnitId = useStorageStore((state) => state.selectedUnitId);
@@ -203,7 +204,23 @@ export default function CheckInScreen() {
       >
         <View style={styles.container}>
           <View style={styles.header}>
-            <Text style={[styles.title, { color: colors.text }]}>Check-In &amp; Inventory</Text>
+            <View style={styles.headerTopRow}>
+              <Text style={[styles.title, { color: colors.text }]}>Check-In &amp; Inventory</Text>
+              <View
+                testID="checkin-active-room"
+                style={[
+                  styles.roomPill,
+                  {
+                    backgroundColor: isDark ? '#1E293B' : '#EFF6FF',
+                    borderColor: accentColor,
+                  },
+                ]}
+              >
+                <Text style={[styles.roomPillText, { color: accentColor }]}>
+                  Room: {room.name}
+                </Text>
+              </View>
+            </View>
             <Text style={[styles.subtitle, { color: colors.textSecondary }]}>
               Scan or enter items and assign them to an exact 3D storage shelf.
             </Text>
@@ -607,6 +624,23 @@ const styles = StyleSheet.create({
   },
   header: {
     gap: 4,
+  },
+  headerTopRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    flexWrap: 'wrap',
+    gap: 8,
+  },
+  roomPill: {
+    borderWidth: 1,
+    borderRadius: 999,
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+  },
+  roomPillText: {
+    fontSize: 12,
+    fontWeight: '700',
   },
   title: {
     fontSize: 28,

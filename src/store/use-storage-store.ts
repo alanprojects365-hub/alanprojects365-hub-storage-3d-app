@@ -4,14 +4,17 @@ import { createJSONStorage, persist, type StateStorage } from 'zustand/middlewar
 import {
   checkInItem,
   createOrderOut,
+  createRoomWorkspace,
   createStarterState,
   fulfillOrderOut,
   findFirstValidPlacement,
   isUnitWithinRoom,
   moveUnitByDelta,
+  placeUnitAtPosition,
   rotateUnit90,
   UNIT_PRESETS,
   type InventoryItem,
+  type RoomWorkspace,
   type StorageOrder,
   type StorageRoom,
   type StorageUnit,
@@ -63,6 +66,8 @@ export type RoomDimensionsPatch = Partial<
 >;
 
 export type StorageStoreState = {
+  rooms: RoomWorkspace[];
+  activeRoomId: string;
   room: StorageRoom;
   units: StorageUnit[];
   inventory: InventoryItem[];
@@ -72,9 +77,17 @@ export type StorageStoreState = {
   lastError: string | null;
   clearError: () => void;
   selectUnit: (unitId: string | null) => void;
+  switchRoom: (roomId: string) => boolean;
+  createRoom: (
+    name: string,
+    dimensions?: { widthMeters?: number; depthMeters?: number; heightMeters?: number }
+  ) => RoomWorkspace | null;
+  renameRoom: (roomId: string, name: string) => boolean;
+  deleteRoom: (roomId: string) => boolean;
   updateRoomDimensions: (patch: RoomDimensionsPatch) => boolean;
   addUnit: (kind: StorageUnitKind) => StorageUnit | null;
   moveSelectedUnit: (dx: number, dz: number) => boolean;
+  moveUnitToPosition: (unitId: string, targetX: number, targetZ: number) => boolean;
   rotateSelectedUnit: () => boolean;
   removeUnit: (unitId: string) => boolean;
   checkIn: (input: CheckInInput) => boolean;
@@ -86,6 +99,15 @@ export type StorageStoreState = {
   completeOrder: (orderId: string) => boolean;
   resetDemoData: () => void;
   clearRoom: () => void;
+};
+
+type PersistedStorageState = {
+  rooms: RoomWorkspace[];
+  activeRoomId: string;
+  room: StorageRoom;
+  units: StorageUnit[];
+  inventory: InventoryItem[];
+  orders: StorageOrder[];
 };
 
 function generateUniqueUnitMeta(
@@ -117,6 +139,27 @@ function generateUniqueItemId(inventory: InventoryItem[]): string {
   return `item-${counter}`;
 }
 
+function generateUniqueRoomId(rooms: RoomWorkspace[]): string {
+  const existingIds = new Set(rooms.map((entry) => entry.room.id));
+  let counter = rooms.length + 1;
+  while (existingIds.has(`room-${counter}`)) {
+    counter += 1;
+  }
+  return `room-${counter}`;
+}
+
+function syncActiveWorkspaceFields(workspace: RoomWorkspace): Pick<
+  StorageStoreState,
+  'room' | 'units' | 'inventory' | 'orders'
+> {
+  return {
+    room: workspace.room,
+    units: workspace.units,
+    inventory: workspace.inventory,
+    orders: workspace.orders,
+  };
+}
+
 function formatTransformError(
   action: 'move' | 'rotate',
   reason: 'out_of_bounds' | 'collision'
@@ -135,11 +178,81 @@ function getErrorMessage(error: unknown, fallback: string): string {
   return error instanceof Error ? error.message : fallback;
 }
 
+function migratePersistedStorageState(
+  persistedState: unknown,
+  version: number
+): PersistedStorageState {
+  const fallback = createStarterState();
+
+  if (!persistedState || typeof persistedState !== 'object') {
+    return {
+      rooms: [fallback],
+      activeRoomId: fallback.room.id,
+      ...syncActiveWorkspaceFields(fallback),
+    };
+  }
+
+  const candidate = persistedState as Partial<PersistedStorageState>;
+
+  if (version >= 2 && Array.isArray(candidate.rooms) && candidate.rooms.length > 0) {
+    const active =
+      candidate.rooms.find((entry) => entry.room.id === candidate.activeRoomId) ??
+      candidate.rooms[0];
+    return {
+      rooms: candidate.rooms,
+      activeRoomId: active.room.id,
+      ...syncActiveWorkspaceFields(active),
+    };
+  }
+
+  const room = candidate.room ?? fallback.room;
+  const workspace: RoomWorkspace = {
+    room,
+    units: Array.isArray(candidate.units) ? candidate.units : fallback.units,
+    inventory: Array.isArray(candidate.inventory) ? candidate.inventory : fallback.inventory,
+    orders: Array.isArray(candidate.orders) ? candidate.orders : fallback.orders,
+  };
+
+  return {
+    rooms: [workspace],
+    activeRoomId: workspace.room.id,
+    ...syncActiveWorkspaceFields(workspace),
+  };
+}
+
 const starter = createStarterState();
 
 export const useStorageStore = create<StorageStoreState>()(
   persist(
     (set, get) => {
+      const updateActiveWorkspace = (
+        updater: (workspace: RoomWorkspace) => RoomWorkspace,
+        extraState: Partial<StorageStoreState> = {}
+      ) => {
+        const state = get();
+        const activeWorkspace: RoomWorkspace = state.rooms.find(
+          (entry) => entry.room.id === state.activeRoomId
+        ) ?? {
+          room: state.room,
+          units: state.units,
+          inventory: state.inventory,
+          orders: state.orders,
+        };
+        const nextWorkspace = updater(activeWorkspace);
+        const nextRooms = state.rooms.some((entry) => entry.room.id === state.activeRoomId)
+          ? state.rooms.map((entry) =>
+              entry.room.id === state.activeRoomId ? nextWorkspace : entry
+            )
+          : [...state.rooms, nextWorkspace];
+
+        set({
+          rooms: nextRooms,
+          activeRoomId: nextWorkspace.room.id,
+          ...syncActiveWorkspaceFields(nextWorkspace),
+          ...extraState,
+        });
+      };
+
       const applySelectedTransform = (
         action: 'move' | 'rotate',
         transform: (
@@ -163,14 +276,19 @@ export const useStorageStore = create<StorageStoreState>()(
           return false;
         }
 
-        set({
-          units: state.units.map((unit) => (unit.id === selected.id ? result.unit : unit)),
-          lastError: null,
-        });
+        updateActiveWorkspace(
+          (workspace) => ({
+            ...workspace,
+            units: workspace.units.map((unit) => (unit.id === selected.id ? result.unit : unit)),
+          }),
+          { lastError: null }
+        );
         return true;
       };
 
       return {
+        rooms: [starter],
+        activeRoomId: starter.room.id,
         room: starter.room,
         units: starter.units,
         inventory: starter.inventory,
@@ -182,6 +300,130 @@ export const useStorageStore = create<StorageStoreState>()(
         clearError: () => set({ lastError: null }),
 
         selectUnit: (unitId) => set({ selectedUnitId: unitId }),
+
+        switchRoom: (roomId) => {
+          const state = get();
+          const target = state.rooms.find((entry) => entry.room.id === roomId);
+          if (!target) {
+            set({ lastError: 'Storage room not found.' });
+            return false;
+          }
+
+          set({
+            activeRoomId: target.room.id,
+            ...syncActiveWorkspaceFields(target),
+            selectedUnitId: null,
+            activePickOrderId: null,
+            lastError: null,
+          });
+          return true;
+        },
+
+        createRoom: (name, dimensions) => {
+          const trimmedName = name.trim();
+          if (!trimmedName) {
+            set({ lastError: 'Room name is required.' });
+            return null;
+          }
+
+          const widthMeters =
+            dimensions?.widthMeters !== undefined ? Math.max(2, dimensions.widthMeters) : 6;
+          const depthMeters =
+            dimensions?.depthMeters !== undefined ? Math.max(2, dimensions.depthMeters) : 4;
+          const heightMeters =
+            dimensions?.heightMeters !== undefined ? Math.max(2, dimensions.heightMeters) : 3;
+
+          if (
+            !Number.isFinite(widthMeters) ||
+            !Number.isFinite(depthMeters) ||
+            !Number.isFinite(heightMeters)
+          ) {
+            set({ lastError: 'Room dimensions must be valid numbers.' });
+            return null;
+          }
+
+          const state = get();
+          const workspace = createRoomWorkspace({
+            id: generateUniqueRoomId(state.rooms),
+            name: trimmedName,
+            widthMeters,
+            depthMeters,
+            heightMeters,
+          });
+
+          set({
+            rooms: [...state.rooms, workspace],
+            activeRoomId: workspace.room.id,
+            ...syncActiveWorkspaceFields(workspace),
+            selectedUnitId: null,
+            activePickOrderId: null,
+            lastError: null,
+          });
+          return workspace;
+        },
+
+        renameRoom: (roomId, name) => {
+          const trimmedName = name.trim();
+          if (!trimmedName) {
+            set({ lastError: 'Room name is required.' });
+            return false;
+          }
+
+          const state = get();
+          const target = state.rooms.find((entry) => entry.room.id === roomId);
+          if (!target) {
+            set({ lastError: 'Storage room not found.' });
+            return false;
+          }
+
+          const updatedRoom: StorageRoom = {
+            ...target.room,
+            name: trimmedName,
+          };
+          const nextRooms = state.rooms.map((entry) =>
+            entry.room.id === roomId ? { ...entry, room: updatedRoom } : entry
+          );
+
+          set({
+            rooms: nextRooms,
+            ...(roomId === state.activeRoomId ? { room: updatedRoom } : {}),
+            lastError: null,
+          });
+          return true;
+        },
+
+        deleteRoom: (roomId) => {
+          const state = get();
+          if (state.rooms.length <= 1) {
+            set({ lastError: 'Cannot delete the last remaining storage room.' });
+            return false;
+          }
+
+          const target = state.rooms.find((entry) => entry.room.id === roomId);
+          if (!target) {
+            set({ lastError: 'Storage room not found.' });
+            return false;
+          }
+
+          const nextRooms = state.rooms.filter((entry) => entry.room.id !== roomId);
+          if (roomId === state.activeRoomId) {
+            const nextActive = nextRooms[0];
+            set({
+              rooms: nextRooms,
+              activeRoomId: nextActive.room.id,
+              ...syncActiveWorkspaceFields(nextActive),
+              selectedUnitId: null,
+              activePickOrderId: null,
+              lastError: null,
+            });
+          } else {
+            set({
+              rooms: nextRooms,
+              lastError: null,
+            });
+          }
+          return true;
+        },
 
         updateRoomDimensions: (patch) => {
           const state = get();
@@ -219,7 +461,9 @@ export const useStorageStore = create<StorageStoreState>()(
             return false;
           }
 
-          set({ room: nextRoom, lastError: null });
+          updateActiveWorkspace((workspace) => ({ ...workspace, room: nextRoom }), {
+            lastError: null,
+          });
           return true;
         },
 
@@ -234,11 +478,16 @@ export const useStorageStore = create<StorageStoreState>()(
             return null;
           }
 
-          set({
-            units: [...state.units, placed],
-            selectedUnitId: placed.id,
-            lastError: null,
-          });
+          updateActiveWorkspace(
+            (workspace) => ({
+              ...workspace,
+              units: [...workspace.units, placed],
+            }),
+            {
+              selectedUnitId: placed.id,
+              lastError: null,
+            }
+          );
           return placed;
         },
 
@@ -246,6 +495,35 @@ export const useStorageStore = create<StorageStoreState>()(
           applySelectedTransform('move', (unit, units, room) =>
             moveUnitByDelta(unit, dx, dz, units, room)
           ),
+
+        moveUnitToPosition: (unitId, targetX, targetZ) => {
+          if (!Number.isFinite(targetX) || !Number.isFinite(targetZ)) {
+            set({ lastError: 'Target coordinates must be valid numbers.' });
+            return false;
+          }
+
+          const state = get();
+          const target = state.units.find((unit) => unit.id === unitId);
+          if (!target) {
+            set({ lastError: 'Storage unit not found.' });
+            return false;
+          }
+
+          const result = placeUnitAtPosition(target, targetX, targetZ, state.units, state.room);
+          if (!result.ok) {
+            set({ lastError: formatTransformError('move', result.reason) });
+            return false;
+          }
+
+          updateActiveWorkspace(
+            (workspace) => ({
+              ...workspace,
+              units: workspace.units.map((unit) => (unit.id === unitId ? result.unit : unit)),
+            }),
+            { lastError: null }
+          );
+          return true;
+        },
 
         rotateSelectedUnit: () =>
           applySelectedTransform('rotate', (unit, units, room) =>
@@ -270,11 +548,16 @@ export const useStorageStore = create<StorageStoreState>()(
             return false;
           }
 
-          set({
-            units: state.units.filter((unit) => unit.id !== unitId),
-            selectedUnitId: state.selectedUnitId === unitId ? null : state.selectedUnitId,
-            lastError: null,
-          });
+          updateActiveWorkspace(
+            (workspace) => ({
+              ...workspace,
+              units: workspace.units.filter((unit) => unit.id !== unitId),
+            }),
+            {
+              selectedUnitId: state.selectedUnitId === unitId ? null : state.selectedUnitId,
+              lastError: null,
+            }
+          );
           return true;
         },
 
@@ -313,7 +596,13 @@ export const useStorageStore = create<StorageStoreState>()(
               unitId: input.unitId,
               shelfLevel: input.shelfLevel,
             });
-            set({ inventory: nextInventory, lastError: null });
+            updateActiveWorkspace(
+              (workspace) => ({
+                ...workspace,
+                inventory: nextInventory,
+              }),
+              { lastError: null }
+            );
             return true;
           } catch (error) {
             set({ lastError: getErrorMessage(error, 'Failed to check in item.') });
@@ -344,10 +633,13 @@ export const useStorageStore = create<StorageStoreState>()(
               lines,
               inventory: state.inventory,
             });
-            set({
-              orders: [...state.orders, order],
-              lastError: null,
-            });
+            updateActiveWorkspace(
+              (workspace) => ({
+                ...workspace,
+                orders: [...workspace.orders, order],
+              }),
+              { lastError: null }
+            );
             return order;
           } catch (error) {
             set({ lastError: getErrorMessage(error, 'Failed to create order.') });
@@ -367,13 +659,20 @@ export const useStorageStore = create<StorageStoreState>()(
 
           try {
             const result = fulfillOrderOut(state.inventory, targetOrder);
-            set({
-              inventory: result.inventory,
-              orders: state.orders.map((order) => (order.id === orderId ? result.order : order)),
-              activePickOrderId:
-                state.activePickOrderId === orderId ? null : state.activePickOrderId,
-              lastError: null,
-            });
+            updateActiveWorkspace(
+              (workspace) => ({
+                ...workspace,
+                inventory: result.inventory,
+                orders: workspace.orders.map((order) =>
+                  order.id === orderId ? result.order : order
+                ),
+              }),
+              {
+                activePickOrderId:
+                  state.activePickOrderId === orderId ? null : state.activePickOrderId,
+                lastError: null,
+              }
+            );
             return true;
           } catch (error) {
             set({ lastError: getErrorMessage(error, 'Failed to complete order.') });
@@ -384,31 +683,40 @@ export const useStorageStore = create<StorageStoreState>()(
         resetDemoData: () => {
           const fresh = createStarterState();
           set({
-            room: fresh.room,
-            units: fresh.units,
-            inventory: fresh.inventory,
-            orders: fresh.orders,
+            rooms: [fresh],
+            activeRoomId: fresh.room.id,
+            ...syncActiveWorkspaceFields(fresh),
             selectedUnitId: null,
             activePickOrderId: null,
             lastError: null,
           });
         },
 
-        clearRoom: () =>
-          set({
-            units: [],
-            inventory: [],
-            orders: [],
-            selectedUnitId: null,
-            activePickOrderId: null,
-            lastError: null,
-          }),
+        clearRoom: () => {
+          updateActiveWorkspace(
+            (workspace) => ({
+              ...workspace,
+              units: [],
+              inventory: [],
+              orders: [],
+            }),
+            {
+              selectedUnitId: null,
+              activePickOrderId: null,
+              lastError: null,
+            }
+          );
+        },
       };
     },
     {
       name: 'storage-3d-app-state',
+      version: 2,
       storage: createJSONStorage(() => ssrSafeStorage),
-      partialize: (state) => ({
+      migrate: migratePersistedStorageState,
+      partialize: (state): PersistedStorageState => ({
+        rooms: state.rooms,
+        activeRoomId: state.activeRoomId,
         room: state.room,
         units: state.units,
         inventory: state.inventory,

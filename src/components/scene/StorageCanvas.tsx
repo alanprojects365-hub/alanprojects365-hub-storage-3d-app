@@ -1,9 +1,15 @@
 /* eslint-disable react/no-unknown-property */
 import { Canvas } from '@react-three/fiber';
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { PanResponder, Pressable, StyleSheet, Text, View } from 'react-native';
 
-import type { InventoryItem, StorageRoom, StorageUnit } from '@/domain/storage';
+import {
+  type InventoryItem,
+  type StorageRoom,
+  type StorageUnit,
+  placeUnitAtPosition,
+  snapToGrid,
+} from '@/domain/storage';
 import { OrbitCameraRig } from './OrbitCameraRig';
 import { RoomEnvironment } from './RoomEnvironment';
 import { StorageUnitMesh } from './StorageUnitMesh';
@@ -15,6 +21,17 @@ export type StorageCanvasProps = {
   selectedUnitId: string | null;
   highlightedSlots: { unitId: string; shelfLevel: number }[];
   onSelectUnit: (unitId: string | null) => void;
+  onMoveUnit?: (unitId: string, targetX: number, targetZ: number) => boolean;
+};
+
+type InteractionMode = 'orbit' | 'drag';
+
+type DragPreview = {
+  unitId: string;
+  snappedX: number;
+  snappedZ: number;
+  valid: boolean;
+  reason?: 'out_of_bounds' | 'collision';
 };
 
 type CameraState = {
@@ -28,6 +45,7 @@ const MAX_POLAR = 1.45;
 const MIN_RADIUS = 2.5;
 const EMPTY_ITEMS: InventoryItem[] = [];
 const EMPTY_LEVELS: number[] = [];
+const NOOP_RAYCAST = () => {};
 
 function useIsClientMounted(): boolean {
   const [mounted, setMounted] = useState(false);
@@ -55,17 +73,21 @@ function createOrbitPanResponder(
 ) {
   let lastDx = 0;
   let lastDy = 0;
+  let orbitEnabled = true;
 
-  return PanResponder.create({
+  const responder = PanResponder.create({
     onStartShouldSetPanResponder: () => false,
     onMoveShouldSetPanResponder: (_evt, gestureState) =>
-      Math.abs(gestureState.dx) > 4 || Math.abs(gestureState.dy) > 4,
+      orbitEnabled && (Math.abs(gestureState.dx) > 4 || Math.abs(gestureState.dy) > 4),
     onPanResponderTerminationRequest: () => false,
     onPanResponderGrant: () => {
       lastDx = 0;
       lastDy = 0;
     },
     onPanResponderMove: (_evt, gestureState) => {
+      if (!orbitEnabled) {
+        return;
+      }
       const deltaX = gestureState.dx - lastDx;
       const deltaY = gestureState.dy - lastDy;
       lastDx = gestureState.dx;
@@ -73,10 +95,18 @@ function createOrbitPanResponder(
       onOrbitDelta(deltaX, deltaY);
     },
   });
+
+  return {
+    panHandlers: responder.panHandlers,
+    setOrbitEnabled: (enabled: boolean) => {
+      orbitEnabled = enabled;
+    },
+  };
 }
 
 /**
  * Cross-platform 3D Storage Builder viewport with SSR-safe client mount guard,
+ * Orbit / Drag Unit interaction modes, GLB / Simple rendering toggle,
  * touch/mouse orbit PanResponder, and camera preset overlay controls.
  */
 export function StorageCanvas({
@@ -86,13 +116,16 @@ export function StorageCanvas({
   selectedUnitId,
   highlightedSlots,
   onSelectUnit,
+  onMoveUnit,
 }: StorageCanvasProps) {
   const mounted = useIsClientMounted();
   const [camera, setCamera] = useState<CameraState>(() => getDefaultCamera(room));
+  const [interactionMode, setInteractionMode] = useState<InteractionMode>('orbit');
+  const [useGlbModels, setUseGlbModels] = useState(true);
+  const [dragPreview, setDragPreview] = useState<DragPreview | null>(null);
 
-  const maxRadius = Math.max(room.widthMeters, room.depthMeters) * 3.5;
-  const defaultRadius = Math.max(room.widthMeters, room.depthMeters) * 1.45;
-  const targetY = Math.max(0.6, room.heightMeters * 0.35);
+  const interactionModeRef = useRef<InteractionMode>(interactionMode);
+  const dragPreviewRef = useRef<DragPreview | null>(dragPreview);
 
   const panResponder = useMemo(
     () =>
@@ -105,6 +138,24 @@ export function StorageCanvas({
       }),
     []
   );
+
+  useEffect(() => {
+    interactionModeRef.current = interactionMode;
+    panResponder.setOrbitEnabled(interactionMode === 'orbit');
+  }, [interactionMode, panResponder]);
+
+  useEffect(() => {
+    dragPreviewRef.current = dragPreview;
+  }, [dragPreview]);
+
+  const updateDragPreview = useCallback((next: DragPreview | null) => {
+    dragPreviewRef.current = next;
+    setDragPreview(next);
+  }, []);
+
+  const maxRadius = Math.max(room.widthMeters, room.depthMeters) * 3.5;
+  const defaultRadius = Math.max(room.widthMeters, room.depthMeters) * 1.45;
+  const targetY = Math.max(0.6, room.heightMeters * 0.35);
 
   const itemsByUnitId = useMemo(() => {
     const map = new Map<string, InventoryItem[]>();
@@ -134,6 +185,51 @@ export function StorageCanvas({
     return map;
   }, [highlightedSlots]);
 
+  const draggedUnit = useMemo(() => {
+    if (!dragPreview) return null;
+    return units.find((u) => u.id === dragPreview.unitId) ?? null;
+  }, [dragPreview, units]);
+
+  const handleSelectMode = (nextMode: InteractionMode) => {
+    interactionModeRef.current = nextMode;
+    panResponder.setOrbitEnabled(nextMode === 'orbit');
+    setInteractionMode(nextMode);
+    if (nextMode !== 'drag') {
+      updateDragPreview(null);
+    }
+  };
+
+  const handlePointerDownUnit = useCallback(
+    (unitId: string) => {
+      if (interactionModeRef.current !== 'drag') {
+        return;
+      }
+      const targetUnit = units.find((u) => u.id === unitId);
+      if (!targetUnit) {
+        return;
+      }
+      onSelectUnit(unitId);
+      updateDragPreview({
+        unitId,
+        snappedX: snapToGrid(targetUnit.position.x, room.gridStepMeters),
+        snappedZ: snapToGrid(targetUnit.position.z, room.gridStepMeters),
+        valid: true,
+      });
+    },
+    [units, room.gridStepMeters, onSelectUnit, updateDragPreview]
+  );
+
+  const commitDrag = useCallback(() => {
+    const current = dragPreviewRef.current;
+    if (!current) {
+      return;
+    }
+    if (current.valid && onMoveUnit) {
+      onMoveUnit(current.unitId, current.snappedX, current.snappedZ);
+    }
+    updateDragPreview(null);
+  }, [onMoveUnit, updateDragPreview]);
+
   const setIsoPreset = () => {
     setCamera({ azimuth: 0.72, polar: 1.05, radius: defaultRadius });
   };
@@ -160,6 +256,21 @@ export function StorageCanvas({
     }));
   };
 
+  const ghostColor = dragPreview?.valid ? '#22C55E' : '#EF4444';
+  const ghostBorderThickness = 0.04;
+
+  const dragStatusText = useMemo(() => {
+    if (!dragPreview) {
+      return 'Drag any unit across the floor';
+    }
+    if (dragPreview.valid) {
+      return `Drop at (${dragPreview.snappedX.toFixed(1)}, ${dragPreview.snappedZ.toFixed(1)}) — Valid`;
+    }
+    return dragPreview.reason === 'out_of_bounds'
+      ? 'Blocked: out of bounds'
+      : 'Blocked: collision';
+  }, [dragPreview]);
+
   return (
     <View style={styles.container} {...panResponder.panHandlers}>
       {mounted ? (
@@ -168,7 +279,11 @@ export function StorageCanvas({
             style={styles.canvasElement}
             camera={{ fov: 45, near: 0.1, far: 100, position: [5.5, 5.2, 6.2] }}
             dpr={[1, 2]}
-            onPointerMissed={() => onSelectUnit(null)}
+            onPointerMissed={() => {
+              if (!dragPreviewRef.current) {
+                onSelectUnit(null);
+              }
+            }}
           >
             <color attach="background" args={['#0F172A']} />
             <OrbitCameraRig
@@ -186,13 +301,209 @@ export function StorageCanvas({
                 selected={unit.id === selectedUnitId}
                 highlightedShelfLevels={highlightedByUnitId.get(unit.id) ?? EMPTY_LEVELS}
                 onSelect={onSelectUnit}
+                useGlbModels={useGlbModels}
+                isDragging={dragPreview?.unitId === unit.id}
+                onPointerDownUnit={interactionMode === 'drag' ? handlePointerDownUnit : undefined}
               />
             ))}
+
+            {dragPreview && draggedUnit && (
+              <>
+                <mesh
+                  position={[0, 0.005, 0]}
+                  rotation={[-Math.PI / 2, 0, 0]}
+                  onPointerMove={(e) => {
+                    e.stopPropagation();
+                    const res = placeUnitAtPosition(
+                      draggedUnit,
+                      e.point.x,
+                      e.point.z,
+                      units,
+                      room
+                    );
+                    updateDragPreview({
+                      unitId: draggedUnit.id,
+                      snappedX: res.ok ? res.unit.position.x : res.snappedPosition.x,
+                      snappedZ: res.ok ? res.unit.position.z : res.snappedPosition.z,
+                      valid: res.ok,
+                      reason: res.ok ? undefined : res.reason,
+                    });
+                  }}
+                  onPointerUp={(e) => {
+                    e.stopPropagation();
+                    commitDrag();
+                  }}
+                  onPointerOut={() => commitDrag()}
+                >
+                  <planeGeometry args={[room.widthMeters * 4, room.depthMeters * 4]} />
+                  <meshBasicMaterial transparent opacity={0} depthWrite={false} />
+                </mesh>
+
+                <group
+                  position={[dragPreview.snappedX, 0, dragPreview.snappedZ]}
+                  rotation={[0, (draggedUnit.rotationDeg * Math.PI) / 180, 0]}
+                >
+                  <mesh
+                    position={[0, draggedUnit.dimensions.y / 2, 0]}
+                    raycast={NOOP_RAYCAST}
+                  >
+                    <boxGeometry
+                      args={[
+                        draggedUnit.dimensions.x,
+                        draggedUnit.dimensions.y,
+                        draggedUnit.dimensions.z,
+                      ]}
+                    />
+                    <meshStandardMaterial
+                      color={ghostColor}
+                      emissive={ghostColor}
+                      emissiveIntensity={0.35}
+                      transparent
+                      opacity={0.38}
+                      depthWrite={false}
+                    />
+                  </mesh>
+
+                  <group position={[0, 0.018, 0]}>
+                    <mesh raycast={NOOP_RAYCAST}>
+                      <boxGeometry
+                        args={[
+                          draggedUnit.dimensions.x + 0.06,
+                          0.006,
+                          draggedUnit.dimensions.z + 0.06,
+                        ]}
+                      />
+                      <meshStandardMaterial
+                        color={ghostColor}
+                        emissive={ghostColor}
+                        emissiveIntensity={0.45}
+                        transparent
+                        opacity={0.3}
+                        depthWrite={false}
+                      />
+                    </mesh>
+                    <mesh
+                      position={[0, 0.004, -(draggedUnit.dimensions.z + 0.06) / 2]}
+                      raycast={NOOP_RAYCAST}
+                    >
+                      <boxGeometry
+                        args={[
+                          draggedUnit.dimensions.x + 0.06 + ghostBorderThickness,
+                          0.01,
+                          ghostBorderThickness,
+                        ]}
+                      />
+                      <meshStandardMaterial
+                        color={ghostColor}
+                        emissive={ghostColor}
+                        emissiveIntensity={0.55}
+                      />
+                    </mesh>
+                    <mesh
+                      position={[0, 0.004, (draggedUnit.dimensions.z + 0.06) / 2]}
+                      raycast={NOOP_RAYCAST}
+                    >
+                      <boxGeometry
+                        args={[
+                          draggedUnit.dimensions.x + 0.06 + ghostBorderThickness,
+                          0.01,
+                          ghostBorderThickness,
+                        ]}
+                      />
+                      <meshStandardMaterial
+                        color={ghostColor}
+                        emissive={ghostColor}
+                        emissiveIntensity={0.55}
+                      />
+                    </mesh>
+                    <mesh
+                      position={[-(draggedUnit.dimensions.x + 0.06) / 2, 0.004, 0]}
+                      raycast={NOOP_RAYCAST}
+                    >
+                      <boxGeometry
+                        args={[
+                          ghostBorderThickness,
+                          0.01,
+                          draggedUnit.dimensions.z + 0.06 + ghostBorderThickness,
+                        ]}
+                      />
+                      <meshStandardMaterial
+                        color={ghostColor}
+                        emissive={ghostColor}
+                        emissiveIntensity={0.55}
+                      />
+                    </mesh>
+                    <mesh
+                      position={[(draggedUnit.dimensions.x + 0.06) / 2, 0.004, 0]}
+                      raycast={NOOP_RAYCAST}
+                    >
+                      <boxGeometry
+                        args={[
+                          ghostBorderThickness,
+                          0.01,
+                          draggedUnit.dimensions.z + 0.06 + ghostBorderThickness,
+                        ]}
+                      />
+                      <meshStandardMaterial
+                        color={ghostColor}
+                        emissive={ghostColor}
+                        emissiveIntensity={0.55}
+                      />
+                    </mesh>
+                  </group>
+                </group>
+              </>
+            )}
           </Canvas>
         </View>
       ) : (
         <View style={styles.placeholder} testID="storage-canvas-placeholder" />
       )}
+
+      <View style={styles.topLeftOverlay} pointerEvents="box-none">
+        <View style={styles.modePillGroup}>
+          <Pressable
+            style={({ pressed }) => [
+              styles.pillButton,
+              interactionMode === 'orbit' && styles.pillButtonActive,
+              pressed && styles.controlButtonPressed,
+            ]}
+            onPress={() => handleSelectMode('orbit')}
+            accessibilityRole="button"
+            accessibilityLabel="Orbit camera mode"
+            testID="mode-orbit-btn"
+          >
+            <Text style={styles.controlText}>Orbit</Text>
+          </Pressable>
+          <Pressable
+            style={({ pressed }) => [
+              styles.pillButton,
+              interactionMode === 'drag' && styles.pillButtonActive,
+              pressed && styles.controlButtonPressed,
+            ]}
+            onPress={() => handleSelectMode('drag')}
+            accessibilityRole="button"
+            accessibilityLabel="Drag unit mode"
+            testID="mode-drag-btn"
+          >
+            <Text style={styles.controlText}>Drag Unit</Text>
+          </Pressable>
+        </View>
+
+        <Pressable
+          style={({ pressed }) => [
+            styles.controlButton,
+            useGlbModels && styles.glbToggleActive,
+            pressed && styles.controlButtonPressed,
+          ]}
+          onPress={() => setUseGlbModels((prev) => !prev)}
+          accessibilityRole="button"
+          accessibilityLabel={useGlbModels ? 'Switch to simple geometry' : 'Switch to GLB models'}
+          testID="toggle-glb-btn"
+        >
+          <Text style={styles.controlText}>{useGlbModels ? 'GLB' : 'Simple'}</Text>
+        </Pressable>
+      </View>
 
       <View style={styles.controlsOverlay} pointerEvents="box-none">
         <Pressable
@@ -241,6 +552,27 @@ export function StorageCanvas({
           <Text style={styles.controlText}>-</Text>
         </Pressable>
       </View>
+
+      {interactionMode === 'drag' && (
+        <View
+          style={[
+            styles.statusPill,
+            dragPreview && (dragPreview.valid ? styles.statusPillValid : styles.statusPillInvalid),
+          ]}
+          pointerEvents="none"
+          testID="drag-status-pill"
+        >
+          <Text
+            style={[
+              styles.statusPillText,
+              dragPreview &&
+                (dragPreview.valid ? styles.statusTextValid : styles.statusTextInvalid),
+            ]}
+          >
+            {dragStatusText}
+          </Text>
+        </View>
+      )}
     </View>
   );
 }
@@ -270,6 +602,36 @@ const styles = StyleSheet.create({
     flex: 1,
     backgroundColor: '#0F172A',
   },
+  topLeftOverlay: {
+    position: 'absolute',
+    top: 12,
+    left: 12,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  modePillGroup: {
+    flexDirection: 'row',
+    backgroundColor: 'rgba(15, 23, 42, 0.85)',
+    borderWidth: 1,
+    borderColor: '#334155',
+    borderRadius: 8,
+    padding: 2,
+    gap: 2,
+  },
+  pillButton: {
+    borderRadius: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  pillButtonActive: {
+    backgroundColor: '#2563EB',
+  },
+  glbToggleActive: {
+    borderColor: '#38BDF8',
+  },
   controlsOverlay: {
     position: 'absolute',
     top: 12,
@@ -296,5 +658,33 @@ const styles = StyleSheet.create({
     color: '#F8FAFC',
     fontSize: 12,
     fontWeight: '600',
+  },
+  statusPill: {
+    position: 'absolute',
+    bottom: 12,
+    left: 12,
+    backgroundColor: 'rgba(15, 23, 42, 0.88)',
+    borderWidth: 1,
+    borderColor: '#334155',
+    borderRadius: 999,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+  },
+  statusPillValid: {
+    borderColor: '#22C55E',
+  },
+  statusPillInvalid: {
+    borderColor: '#EF4444',
+  },
+  statusPillText: {
+    color: '#CBD5E1',
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  statusTextValid: {
+    color: '#4ADE80',
+  },
+  statusTextInvalid: {
+    color: '#FCA5A5',
   },
 });
