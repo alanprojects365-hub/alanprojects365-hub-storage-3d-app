@@ -4,30 +4,49 @@ import { useEffect, useMemo, useRef } from 'react';
 import * as THREE from 'three';
 
 import {
+  EURO_PALLET_DEPTH,
+  EURO_PALLET_HEIGHT,
+  EURO_PALLET_WIDTH,
+  EURO_RACK_BEAM_HEIGHTS,
+  EURO_RACK_SLOT_OFFSETS_X,
   type InventoryItem,
   type StorageUnit,
-  type StorageUnitKind,
   UNIT_PRESETS,
 } from '@/domain/storage';
 import { useStorageModelClone } from './ModelAssets';
+
+export type SlotHighlight = {
+  shelfLevel: number;
+  palletSlot: number;
+};
 
 export type StorageUnitMeshProps = {
   unit: StorageUnit;
   items: InventoryItem[];
   selected: boolean;
-  highlightedShelfLevels: number[];
+  highlightedSlots: SlotHighlight[];
   onSelect: (unitId: string) => void;
   useGlbModels?: boolean;
   isDragging?: boolean;
   onPointerDownUnit?: (unitId: string) => void;
 };
 
-type CargoBoxSpec = {
+type OccupiedSlotEntry = {
   key: string;
-  position: [number, number, number];
-  size: [number, number, number];
-  color: string;
-  highlighted: boolean;
+  shelfLevel: number;
+  palletSlot: number;
+  slotX: number;
+  deckY: number;
+};
+
+type HighlightVolumeSpec = {
+  key: string;
+  slotX: number;
+  deckY: number;
+  plateW: number;
+  plateD: number;
+  volumeH: number;
+  volumeBottomOffset: number;
 };
 
 type PulsingStandardMaterialProps = {
@@ -41,9 +60,13 @@ type PulsingStandardMaterialProps = {
   depthWrite?: boolean;
 };
 
-const CARGO_PALETTE = ['#D97706', '#EAB308', '#CA8A04', '#F59E0B'] as const;
-const TOTE_MODEL_SIZE = { x: 0.36, y: 0.24, z: 0.32 } as const;
 const DRAG_DIM_OPACITY = 0.45;
+const PALLET_COL_XS = [-0.35, 0, 0.35] as const;
+const PALLET_ROW_ZS = [-0.5275, 0, 0.5275] as const;
+const PALLET_DECK_XS = [-0.34, -0.17, 0, 0.17, 0.34] as const;
+const CARGO_XS = [-0.188, 0.188] as const;
+const CARGO_ZS = [-0.2815, 0.2815] as const;
+const CARGO_YS = [0.17725, 0.53775] as const;
 
 function cloneGroupWithOpacity(source: THREE.Group, opacity: number): THREE.Group {
   const clone = source.clone(true);
@@ -113,92 +136,250 @@ function PulsingStandardMaterial({
   );
 }
 
-function getShelfLevelY(levelIndex0: number, levels: number, height: number, kind: StorageUnitKind): number {
-  if (kind === 'pallet') {
-    return Math.max(0.04, height - 0.02);
+/** Returns the top deck Y height (meters) for a 1-based storage level. */
+function getLevelDeckY(unit: StorageUnit, level: number): number {
+  if (unit.kind === 'rack') {
+    return EURO_RACK_BEAM_HEIGHTS[level - 1] ?? (level - 1) * 1.25;
   }
-  if (kind === 'bin') {
-    if (levels <= 1) {
-      return Math.min(0.06, height * 0.15);
-    }
-    const minY = Math.min(0.06, height * 0.12);
-    const maxY = Math.max(minY + 0.05, height * 0.72);
-    return minY + ((maxY - minY) * levelIndex0) / (levels - 1);
+  if (unit.kind === 'floor-bay' || unit.kind === 'pallet') {
+    return 0;
   }
+  if (unit.kind === 'bin') {
+    return 0.06;
+  }
+  const levels = Math.max(1, unit.shelfLevels);
+  const minY = Math.min(0.16, unit.dimensions.y * 0.12);
   if (levels <= 1) {
-    return Math.min(0.16, height * 0.25);
+    return minY;
   }
-  const minY = Math.min(0.16, height * 0.12);
-  const maxY = Math.max(minY + 0.1, height * 0.78);
-  return minY + ((maxY - minY) * levelIndex0) / (levels - 1);
+  const maxY = Math.max(minY + 0.1, unit.dimensions.y * 0.78);
+  return minY + ((maxY - minY) * (level - 1)) / (levels - 1);
 }
 
-function buildCargoBoxes(
-  unit: StorageUnit,
-  items: InventoryItem[],
-  shelfYs: number[],
-  highlightedSet: Set<number>
-): CargoBoxSpec[] {
-  const levels = shelfYs.length;
-  const { x: w, y: h, z: d } = unit.dimensions;
-  const usableW = Math.max(0.12, w - 0.12);
-  const usableD = Math.max(0.12, d - 0.12);
-  const levelGap = levels > 1 ? Math.max(0.18, (shelfYs[levels - 1] - shelfYs[0]) / (levels - 1)) : h * 0.75;
-
-  const grouped = new Map<number, InventoryItem[]>();
-  for (const item of items) {
-    const clampedLevel = Math.max(1, Math.min(levels, Math.round(item.shelfLevel)));
-    const bucket = grouped.get(clampedLevel);
-    if (bucket) {
-      bucket.push(item);
-    } else {
-      grouped.set(clampedLevel, [item]);
-    }
+/** Returns the local X offset (meters) for a 1-based parallel slot on a level. */
+function getSlotOffsetX(unit: StorageUnit, palletSlot: number): number {
+  if (unit.slotsPerLevel === 3) {
+    return EURO_RACK_SLOT_OFFSETS_X[palletSlot - 1] ?? 0;
   }
-
-  const boxes: CargoBoxSpec[] = [];
-  for (const [level, levelItems] of grouped.entries()) {
-    const shelfY = shelfYs[level - 1];
-    const isHighlighted = highlightedSet.has(level);
-    const totalCount = levelItems.reduce((sum, item) => sum + Math.max(1, Math.min(3, item.quantity)), 0);
-    const boxCount = Math.min(6, Math.max(1, totalCount));
-    const cols = Math.min(3, boxCount);
-    const rows = Math.ceil(boxCount / cols);
-
-    const boxW = Math.min(0.32, (usableW / cols) * 0.82);
-    const boxD = Math.min(0.32, (usableD / rows) * 0.82);
-    const boxH = Math.min(0.28, levelGap * 0.58, h * 0.42);
-    const deckTopY = shelfY + 0.015;
-
-    for (let idx = 0; idx < boxCount; idx += 1) {
-      const col = idx % cols;
-      const row = Math.floor(idx / cols);
-      const offsetX = cols === 1 ? 0 : ((col / (cols - 1)) - 0.5) * (usableW - boxW);
-      const offsetZ = rows === 1 ? 0 : ((row / (rows - 1)) - 0.5) * (usableD - boxD);
-
-      boxes.push({
-        key: `cargo-${level}-${idx}`,
-        position: [offsetX, deckTopY + boxH / 2, offsetZ],
-        size: [boxW, boxH, boxD],
-        color: CARGO_PALETTE[idx % CARGO_PALETTE.length],
-        highlighted: isHighlighted,
-      });
-    }
+  if (unit.slotsPerLevel === 2) {
+    return palletSlot === 1 ? -unit.dimensions.x * 0.24 : unit.dimensions.x * 0.24;
   }
+  return 0;
+}
 
-  return boxes;
+function FloorLineOutline({
+  position = [0, 0.004, 0],
+  width,
+  depth,
+  lineWidth = 0.032,
+  lineHeight = 0.008,
+  color = '#FACC15',
+  isDragging = false,
+}: {
+  position?: [number, number, number];
+  width: number;
+  depth: number;
+  lineWidth?: number;
+  lineHeight?: number;
+  color?: string;
+  isDragging?: boolean;
+}) {
+  const opacity = isDragging ? DRAG_DIM_OPACITY : 1;
+  const innerD = Math.max(0.02, depth - lineWidth * 2);
+
+  return (
+    <group position={position}>
+      <mesh position={[0, 0, -(depth / 2 - lineWidth / 2)]}>
+        <boxGeometry args={[width, lineHeight, lineWidth]} />
+        <meshStandardMaterial
+          color={color}
+          roughness={0.45}
+          metalness={0.05}
+          transparent={isDragging}
+          opacity={opacity}
+        />
+      </mesh>
+      <mesh position={[0, 0, depth / 2 - lineWidth / 2]}>
+        <boxGeometry args={[width, lineHeight, lineWidth]} />
+        <meshStandardMaterial
+          color={color}
+          roughness={0.45}
+          metalness={0.05}
+          transparent={isDragging}
+          opacity={opacity}
+        />
+      </mesh>
+      <mesh position={[-(width / 2 - lineWidth / 2), 0, 0]}>
+        <boxGeometry args={[lineWidth, lineHeight, innerD]} />
+        <meshStandardMaterial
+          color={color}
+          roughness={0.45}
+          metalness={0.05}
+          transparent={isDragging}
+          opacity={opacity}
+        />
+      </mesh>
+      <mesh position={[width / 2 - lineWidth / 2, 0, 0]}>
+        <boxGeometry args={[lineWidth, lineHeight, innerD]} />
+        <meshStandardMaterial
+          color={color}
+          roughness={0.45}
+          metalness={0.05}
+          transparent={isDragging}
+          opacity={opacity}
+        />
+      </mesh>
+    </group>
+  );
+}
+
+/** Procedural 0.80m x 0.144m x 1.20m EPAL 1 Euro-pallet sitting flush at y=0. */
+function ProceduralEuroPallet({
+  position = [0, 0, 0],
+  isDragging = false,
+}: {
+  position?: [number, number, number];
+  isDragging?: boolean;
+}) {
+  const opacity = isDragging ? DRAG_DIM_OPACITY : 1;
+  const runnerH = 0.022;
+  const blockH = 0.078;
+  const stringerH = 0.022;
+  const deckH = EURO_PALLET_HEIGHT - (runnerH + blockH + stringerH);
+
+  return (
+    <group position={position}>
+      {PALLET_COL_XS.map((rx, idx) => (
+        <mesh key={`runner-${idx}`} position={[rx, runnerH / 2, 0]}>
+          <boxGeometry args={[0.1, runnerH, EURO_PALLET_DEPTH]} />
+          <meshStandardMaterial
+            color="#A87239"
+            roughness={0.8}
+            metalness={0.02}
+            transparent={isDragging}
+            opacity={opacity}
+          />
+        </mesh>
+      ))}
+
+      {PALLET_COL_XS.map((rx, xi) =>
+        PALLET_ROW_ZS.map((rz, zi) => (
+          <mesh key={`block-${xi}-${zi}`} position={[rx, runnerH + blockH / 2, rz]}>
+            <boxGeometry args={[0.1, blockH, 0.145]} />
+            <meshStandardMaterial
+              color="#8C5A2B"
+              roughness={0.82}
+              metalness={0.02}
+              transparent={isDragging}
+              opacity={opacity}
+            />
+          </mesh>
+        ))
+      )}
+
+      {PALLET_ROW_ZS.map((rz, idx) => (
+        <mesh key={`stringer-${idx}`} position={[0, runnerH + blockH + stringerH / 2, rz]}>
+          <boxGeometry args={[EURO_PALLET_WIDTH, stringerH, 0.145]} />
+          <meshStandardMaterial
+            color="#A87239"
+            roughness={0.8}
+            metalness={0.02}
+            transparent={isDragging}
+            opacity={opacity}
+          />
+        </mesh>
+      ))}
+
+      {PALLET_DECK_XS.map((dx, idx) => (
+        <mesh
+          key={`deck-${idx}`}
+          position={[dx, runnerH + blockH + stringerH + deckH / 2, 0]}
+        >
+          <boxGeometry args={[0.12, deckH, EURO_PALLET_DEPTH]} />
+          <meshStandardMaterial
+            color={idx % 2 === 0 ? '#C28B4E' : '#A87239'}
+            roughness={0.78}
+            metalness={0.02}
+            transparent={isDragging}
+            opacity={opacity}
+          />
+        </mesh>
+      ))}
+    </group>
+  );
+}
+
+/** Procedural 0.74m x 0.72m x 1.12m stacked carton cargo load sitting flush at y=0. */
+function ProceduralCargoStack({
+  position = [0, 0, 0],
+  scale = [1, 1, 1],
+  isDragging = false,
+}: {
+  position?: [number, number, number];
+  scale?: [number, number, number];
+  isDragging?: boolean;
+}) {
+  const opacity = isDragging ? DRAG_DIM_OPACITY : 1;
+
+  return (
+    <group position={position} scale={scale}>
+      {CARGO_YS.map((cy, yi) =>
+        CARGO_ZS.map((cz, zi) =>
+          CARGO_XS.map((cx, xi) => (
+            <mesh key={`carton-${yi}-${zi}-${xi}`} position={[cx, cy, cz]}>
+              <boxGeometry args={[0.364, 0.3545, 0.547]} />
+              <meshStandardMaterial
+                color={(xi + yi + zi) % 2 === 0 ? '#D4954E' : '#C2833E'}
+                roughness={0.76}
+                metalness={0.02}
+                transparent={isDragging}
+                opacity={opacity}
+              />
+            </mesh>
+          ))
+        )
+      )}
+
+      {CARGO_XS.map((cx, idx) => (
+        <group key={`strap-${idx}`}>
+          <mesh position={[cx, 0.7175, 0]}>
+            <boxGeometry args={[0.022, 0.005, 1.12]} />
+            <meshStandardMaterial
+              color="#0F172A"
+              roughness={0.42}
+              metalness={0.15}
+              transparent={isDragging}
+              opacity={opacity}
+            />
+          </mesh>
+          {([-1, 1] as const).map((sz) => (
+            <mesh key={`strap-v-${sz}`} position={[cx, 0.36, sz * 0.5575]}>
+              <boxGeometry args={[0.022, 0.72, 0.005]} />
+              <meshStandardMaterial
+                color="#0F172A"
+                roughness={0.42}
+                metalness={0.15}
+                transparent={isDragging}
+                opacity={opacity}
+              />
+            </mesh>
+          ))}
+        </group>
+      ))}
+    </group>
+  );
 }
 
 /**
- * Renders a 3D storage unit (Blender GLB model when loaded, with seamless
- * low-poly procedural fallback), its cargo totes/boxes, selection footprint,
- * and pulsing pick highlights.
+ * Renders a 3D Euro-standard storage unit (GLB model when loaded, with seamless
+ * procedural fallback), EPAL 1 Euro-pallets & stacked cargo per occupied slot,
+ * selection footprint, and slot-precise pulsing pick highlights.
  */
 export function StorageUnitMesh({
   unit,
   items,
   selected,
-  highlightedShelfLevels,
+  highlightedSlots,
   onSelect,
   useGlbModels = true,
   isDragging = false,
@@ -206,9 +387,11 @@ export function StorageUnitMesh({
 }: StorageUnitMeshProps) {
   const { x: w, y: h, z: d } = unit.dimensions;
   const levels = Math.max(1, unit.shelfLevels);
+  const maxSlot = Math.max(1, unit.slotsPerLevel);
   const rotationY = (unit.rotationDeg * Math.PI) / 180;
 
   const unitModel = useStorageModelClone(unit.kind, useGlbModels);
+  const palletModel = useStorageModelClone('pallet', useGlbModels);
   const toteModel = useStorageModelClone('tote', useGlbModels);
 
   const dimmedUnitModel = useMemo(() => {
@@ -226,29 +409,60 @@ export function StorageUnitMesh({
 
   const activeUnitModel = useGlbModels ? (isDragging ? dimmedUnitModel : unitModel) : null;
 
-  const highlightedSet = useMemo(
-    () => new Set(highlightedShelfLevels),
-    [highlightedShelfLevels]
-  );
+  const occupiedSlots = useMemo<OccupiedSlotEntry[]>(() => {
+    const entries: OccupiedSlotEntry[] = [];
+    const seen = new Set<string>();
 
-  const shelfYs = useMemo(
-    () => Array.from({ length: levels }, (_, idx) => getShelfLevelY(idx, levels, h, unit.kind)),
-    [levels, h, unit.kind]
-  );
+    for (const item of items) {
+      if (item.quantity <= 0) continue;
+      const shelfLevel = Math.max(1, Math.min(levels, Math.round(item.shelfLevel)));
+      const palletSlot = Math.max(1, Math.min(maxSlot, Math.round(item.palletSlot ?? 1)));
+      const key = `${shelfLevel}:${palletSlot}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
 
-  const cargoBoxes = useMemo(
-    () => buildCargoBoxes(unit, items, shelfYs, highlightedSet),
-    [unit, items, shelfYs, highlightedSet]
-  );
+      entries.push({
+        key,
+        shelfLevel,
+        palletSlot,
+        slotX: getSlotOffsetX(unit, palletSlot),
+        deckY: getLevelDeckY(unit, shelfLevel),
+      });
+    }
 
-  const toteClones = useMemo(() => {
-    if (!toteModel || !useGlbModels) {
+    return entries;
+  }, [items, levels, maxSlot, unit]);
+
+  const isRackOrFloorBay = unit.kind === 'rack' || unit.kind === 'floor-bay';
+
+  const palletClones = useMemo(() => {
+    if (!palletModel || !useGlbModels || !isRackOrFloorBay || occupiedSlots.length === 0) {
       return null;
     }
-    return cargoBoxes.map(() =>
+    return occupiedSlots.map(() =>
+      isDragging ? cloneGroupWithOpacity(palletModel, DRAG_DIM_OPACITY) : palletModel.clone(true)
+    );
+  }, [palletModel, useGlbModels, isRackOrFloorBay, occupiedSlots, isDragging]);
+
+  useEffect(() => {
+    if (!palletClones || !isDragging) {
+      return;
+    }
+    return () => {
+      for (const clone of palletClones) {
+        disposeClonedGroupMaterials(clone);
+      }
+    };
+  }, [palletClones, isDragging]);
+
+  const toteClones = useMemo(() => {
+    if (!toteModel || !useGlbModels || occupiedSlots.length === 0) {
+      return null;
+    }
+    return occupiedSlots.map(() =>
       isDragging ? cloneGroupWithOpacity(toteModel, DRAG_DIM_OPACITY) : toteModel.clone(true)
     );
-  }, [toteModel, useGlbModels, cargoBoxes, isDragging]);
+  }, [toteModel, useGlbModels, occupiedSlots, isDragging]);
 
   useEffect(() => {
     if (!toteClones || !isDragging) {
@@ -261,27 +475,65 @@ export function StorageUnitMesh({
     };
   }, [toteClones, isDragging]);
 
-  const presetDims = UNIT_PRESETS[unit.kind].dimensions;
-  const modelScale: [number, number, number] = [
-    w / presetDims.x,
-    h / presetDims.y,
-    d / presetDims.z,
-  ];
-
-  const highlightedPlateYs = useMemo(() => {
-    if (highlightedSet.size === 0) {
+  const highlightSpecs = useMemo<HighlightVolumeSpec[]>(() => {
+    if (highlightedSlots.length === 0) {
       return [];
     }
-    const entries: { level: number; y: number }[] = [];
-    for (const rawLevel of highlightedSet) {
-      const clampedLevel = Math.max(1, Math.min(levels, Math.round(rawLevel)));
-      if (entries.some((entry) => entry.level === clampedLevel)) {
-        continue;
+
+    const specs: HighlightVolumeSpec[] = [];
+    const seen = new Set<string>();
+
+    for (const rawHighlight of highlightedSlots) {
+      const shelfLevel = Math.max(1, Math.min(levels, Math.round(rawHighlight.shelfLevel)));
+      const palletSlot = Math.max(1, Math.min(maxSlot, Math.round(rawHighlight.palletSlot ?? 1)));
+      const key = `${shelfLevel}:${palletSlot}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+
+      const slotX = getSlotOffsetX(unit, palletSlot);
+      const deckY = getLevelDeckY(unit, shelfLevel);
+
+      if (unit.kind === 'rack' || unit.kind === 'floor-bay' || unit.kind === 'pallet') {
+        specs.push({
+          key,
+          slotX,
+          deckY,
+          plateW: EURO_PALLET_WIDTH + 0.04,
+          plateD: EURO_PALLET_DEPTH + 0.04,
+          volumeH: 0.92,
+          volumeBottomOffset: 0,
+        });
+      } else if (unit.kind === 'shelf') {
+        specs.push({
+          key,
+          slotX,
+          deckY,
+          plateW: Math.max(0.24, w * 0.44),
+          plateD: Math.max(0.24, d - 0.08),
+          volumeH: 0.42,
+          volumeBottomOffset: 0.02,
+        });
+      } else {
+        specs.push({
+          key,
+          slotX,
+          deckY,
+          plateW: w + 0.04,
+          plateD: d + 0.04,
+          volumeH: h,
+          volumeBottomOffset: 0,
+        });
       }
-      entries.push({ level: clampedLevel, y: shelfYs[clampedLevel - 1] + 0.014 });
     }
-    return entries;
-  }, [highlightedSet, levels, shelfYs]);
+
+    return specs;
+  }, [highlightedSlots, levels, maxSlot, unit, w, h, d]);
+
+  const presetDims = UNIT_PRESETS[unit.kind].dimensions;
+  const preserveFlatHeight = unit.kind === 'pallet' || unit.kind === 'floor-bay';
+  const modelScale: [number, number, number] = preserveFlatHeight
+    ? [w / presetDims.x, 1, d / presetDims.z]
+    : [w / presetDims.x, h / presetDims.y, d / presetDims.z];
 
   const handleClick = (event: ThreeEvent<MouseEvent>) => {
     event.stopPropagation();
@@ -308,82 +560,133 @@ export function StorageUnitMesh({
     />
   );
 
-  const renderSurfaceMaterial = (
-    baseColor: string,
-    isHighlighted: boolean,
-    roughness: number,
-    metalness: number
-  ) => {
-    if (isHighlighted) {
-      return (
-        <PulsingStandardMaterial
-          color="#F59E0B"
-          emissiveColor="#F59E0B"
-          baseIntensity={0.65}
-          roughness={roughness}
-          metalness={metalness}
-          transparent={isDragging}
-          opacity={opacity}
-        />
-      );
-    }
-    return renderSolidMaterial(baseColor, roughness, metalness);
-  };
-
   const renderStructure = () => {
-    if (activeUnitModel !== null) {
+    if (unit.kind === 'pallet') {
       return (
         <>
-          <primitive object={activeUnitModel} scale={modelScale} />
-          {highlightedPlateYs.map(({ level, y }) => (
-            <mesh key={`glb-highlight-${level}`} position={[0, y, 0]}>
-              <boxGeometry args={[w + 0.02, 0.026, d + 0.02]} />
-              <PulsingStandardMaterial
-                color="#FBBF24"
-                emissiveColor="#FBBF24"
-                baseIntensity={0.85}
-                roughness={0.3}
-                metalness={0.15}
-                transparent
-                opacity={isDragging ? 0.42 : 0.82}
-              />
-            </mesh>
-          ))}
+          <FloorLineOutline
+            position={[0, 0.004, 0]}
+            width={EURO_PALLET_WIDTH + 0.04}
+            depth={EURO_PALLET_DEPTH + 0.04}
+            lineWidth={0.032}
+            lineHeight={0.008}
+            color="#FACC15"
+            isDragging={isDragging}
+          />
+          {activeUnitModel !== null ? (
+            <primitive object={activeUnitModel} scale={modelScale} />
+          ) : (
+            <ProceduralEuroPallet isDragging={isDragging} />
+          )}
         </>
       );
     }
 
+    if (activeUnitModel !== null) {
+      return <primitive object={activeUnitModel} scale={modelScale} />;
+    }
+
     if (unit.kind === 'rack') {
-      const postW = Math.min(0.06, w * 0.1, d * 0.1);
-      const postOffsetX = w / 2 - postW / 2;
-      const postOffsetZ = d / 2 - postW / 2;
-      const deckW = Math.max(0.05, w - postW * 0.4);
-      const deckD = Math.max(0.05, d - postW * 0.4);
+      const postW = 0.08;
+      const postD = 0.07;
+      const frameD = Math.min(1.1, d);
+      const uprightX = w / 2 - postW / 2;
+      const postZ = frameD / 2 - postD / 2;
+      const beamSpan = Math.max(0.2, w - postW * 2);
+      const beamH = 0.11;
+      const beamD = 0.06;
+      const beamZ = Math.min(0.5, frameD / 2 - beamD / 2);
 
       return (
         <>
-          {[
-            [-postOffsetX, -postOffsetZ],
-            [postOffsetX, -postOffsetZ],
-            [-postOffsetX, postOffsetZ],
-            [postOffsetX, postOffsetZ],
-          ].map(([px, pz], idx) => (
+          {(
+            [
+              [-uprightX, -postZ],
+              [uprightX, -postZ],
+              [-uprightX, postZ],
+              [uprightX, postZ],
+            ] as const
+          ).map(([px, pz], idx) => (
             <mesh key={`post-${idx}`} position={[px, h / 2, pz]}>
-              <boxGeometry args={[postW, h, postW]} />
-              {renderSolidMaterial('#475569', 0.45, 0.55)}
+              <boxGeometry args={[postW, h, postD]} />
+              {renderSolidMaterial('#1E3A8A', 0.38, 0.6)}
             </mesh>
           ))}
 
-          {shelfYs.map((sy, idx) => {
-            const level = idx + 1;
-            const isHighlighted = highlightedSet.has(level);
-            return (
-              <mesh key={`deck-${level}`} position={[0, sy, 0]}>
-                <boxGeometry args={[deckW, 0.03, deckD]} />
-                {renderSurfaceMaterial('#3B82F6', isHighlighted, 0.5, 0.2)}
+          {([-uprightX, uprightX] as const).map((px, sideIdx) =>
+            [0.25, 1.3, 2.55, 3.65].map((sy, barIdx) => (
+              <mesh key={`strut-${sideIdx}-${barIdx}`} position={[px, sy, 0]}>
+                <boxGeometry args={[0.036, 0.036, Math.max(0.1, frameD - postD * 2)]} />
+                {renderSolidMaterial('#94A3B8', 0.35, 0.75)}
               </mesh>
-            );
-          })}
+            ))
+          )}
+
+          {EURO_RACK_SLOT_OFFSETS_X.map((sx, idx) => (
+            <FloorLineOutline
+              key={`ground-slot-${idx}`}
+              position={[sx, 0.004, 0]}
+              width={EURO_PALLET_WIDTH}
+              depth={EURO_PALLET_DEPTH}
+              lineWidth={0.032}
+              lineHeight={0.008}
+              color="#FACC15"
+              isDragging={isDragging}
+            />
+          ))}
+
+          {Array.from({ length: levels }, (_, idx) => idx + 1)
+            .filter((level) => level > 1)
+            .map((level) => {
+              const deckY = getLevelDeckY(unit, level);
+              const beamCenterY = deckY - beamH / 2;
+              return (
+                <group key={`beam-level-${level}`}>
+                  {([-beamZ, beamZ] as const).map((bz, sideIdx) => (
+                    <mesh key={`beam-${sideIdx}`} position={[0, beamCenterY, bz]}>
+                      <boxGeometry args={[beamSpan, beamH, beamD]} />
+                      {renderSolidMaterial('#EA580C', 0.42, 0.35)}
+                    </mesh>
+                  ))}
+                  {EURO_RACK_SLOT_OFFSETS_X.map((sx, barIdx) => (
+                    <mesh key={`support-${barIdx}`} position={[sx, deckY - 0.02, 0]}>
+                      <boxGeometry args={[0.09, 0.04, beamZ * 2]} />
+                      {renderSolidMaterial('#334155', 0.4, 0.65)}
+                    </mesh>
+                  ))}
+                </group>
+              );
+            })}
+        </>
+      );
+    }
+
+    if (unit.kind === 'floor-bay') {
+      const borderW = 0.05;
+      const dividerW = 0.04;
+      const innerD = Math.max(0.1, d - borderW * 2);
+
+      return (
+        <>
+          <mesh position={[0, 0.003, 0]}>
+            <boxGeometry args={[Math.max(0.1, w - borderW * 2), 0.006, innerD]} />
+            {renderSolidMaterial('#1E293B', 0.85, 0.05)}
+          </mesh>
+          <FloorLineOutline
+            position={[0, 0.006, 0]}
+            width={w}
+            depth={d}
+            lineWidth={borderW}
+            lineHeight={0.012}
+            color="#FACC15"
+            isDragging={isDragging}
+          />
+          {([-0.44, 0.44] as const).map((dx, idx) => (
+            <mesh key={`divider-${idx}`} position={[dx, 0.006, 0]}>
+              <boxGeometry args={[dividerW, 0.012, innerD]} />
+              {renderSolidMaterial('#FACC15', 0.45, 0.05)}
+            </mesh>
+          ))}
         </>
       );
     }
@@ -408,47 +711,15 @@ export function StorageUnitMesh({
             {renderSolidMaterial('#047857', 0.7, 0.1)}
           </mesh>
 
-          {shelfYs.map((sy, idx) => {
-            const level = idx + 1;
-            const isHighlighted = highlightedSet.has(level);
-            return (
-              <mesh key={`shelf-${level}`} position={[0, sy, panelT / 2]}>
-                <boxGeometry args={[innerW, 0.03, innerD]} />
-                {renderSurfaceMaterial('#10B981', isHighlighted, 0.55, 0.15)}
-              </mesh>
-            );
-          })}
-        </>
-      );
-    }
-
-    if (unit.kind === 'pallet') {
-      const isHighlighted = highlightedSet.has(1);
-      const runnerH = Math.max(0.03, h * 0.65);
-      const slatH = Math.max(0.02, h - runnerH);
-      const runnerW = Math.min(0.1, w * 0.14);
-      const runnerOffsetX = w / 2 - runnerW / 2;
-      const slatCount = 4;
-      const slatD = (d / slatCount) * 0.72;
-
-      return (
-        <>
-          {[-runnerOffsetX, 0, runnerOffsetX].map((rx, idx) => (
-            <mesh key={`runner-${idx}`} position={[rx, runnerH / 2, 0]}>
-              <boxGeometry args={[runnerW, runnerH, d]} />
-              {renderSolidMaterial('#92400E', 0.85, 0.05)}
+          {Array.from({ length: levels }, (_, idx) => idx + 1).map((level) => (
+            <mesh
+              key={`shelf-${level}`}
+              position={[0, getLevelDeckY(unit, level), panelT / 2]}
+            >
+              <boxGeometry args={[innerW, 0.03, innerD]} />
+              {renderSolidMaterial('#10B981', 0.55, 0.15)}
             </mesh>
           ))}
-
-          {Array.from({ length: slatCount }, (_, idx) => {
-            const sz = ((idx / (slatCount - 1)) - 0.5) * (d - slatD);
-            return (
-              <mesh key={`slat-${idx}`} position={[0, runnerH + slatH / 2, sz]}>
-                <boxGeometry args={[w, slatH, slatD]} />
-                {renderSurfaceMaterial('#B45309', isHighlighted, 0.8, 0.05)}
-              </mesh>
-            );
-          })}
         </>
       );
     }
@@ -458,13 +729,12 @@ export function StorageUnitMesh({
     const wallH = Math.max(0.06, h - wallT);
     const rimH = Math.min(0.05, h * 0.14);
     const rimT = wallT * 1.35;
-    const isHighlighted = highlightedSet.has(1);
 
     return (
       <>
         <mesh position={[0, wallT / 2, 0]}>
           <boxGeometry args={[w, wallT, d]} />
-          {renderSurfaceMaterial('#6D28D9', isHighlighted, 0.55, 0.1)}
+          {renderSolidMaterial('#6D28D9', 0.55, 0.1)}
         </mesh>
         <mesh position={[-(w / 2 - wallT / 2), wallT + wallH / 2, 0]}>
           <boxGeometry args={[wallT, wallH, d]} />
@@ -484,23 +754,133 @@ export function StorageUnitMesh({
         </mesh>
         <mesh position={[0, h - rimH / 2, -(d / 2)]}>
           <boxGeometry args={[w + rimT, rimH, rimT]} />
-          {renderSolidMaterial(isHighlighted ? '#FBBF24' : '#A78BFA', 0.35, 0.2)}
+          {renderSolidMaterial('#A78BFA', 0.35, 0.2)}
         </mesh>
         <mesh position={[0, h - rimH / 2, d / 2]}>
           <boxGeometry args={[w + rimT, rimH, rimT]} />
-          {renderSolidMaterial(isHighlighted ? '#FBBF24' : '#A78BFA', 0.35, 0.2)}
+          {renderSolidMaterial('#A78BFA', 0.35, 0.2)}
         </mesh>
         <mesh position={[-(w / 2), h - rimH / 2, 0]}>
           <boxGeometry args={[rimT, rimH, d + rimT]} />
-          {renderSolidMaterial(isHighlighted ? '#FBBF24' : '#A78BFA', 0.35, 0.2)}
+          {renderSolidMaterial('#A78BFA', 0.35, 0.2)}
         </mesh>
         <mesh position={[w / 2, h - rimH / 2, 0]}>
           <boxGeometry args={[rimT, rimH, d + rimT]} />
-          {renderSolidMaterial(isHighlighted ? '#FBBF24' : '#A78BFA', 0.35, 0.2)}
+          {renderSolidMaterial('#A78BFA', 0.35, 0.2)}
         </mesh>
       </>
     );
   };
+
+  const renderOccupiedCargo = () =>
+    occupiedSlots.map((slot, idx) => {
+      const palletClone = palletClones?.[idx] ?? null;
+      const toteClone = toteClones?.[idx] ?? null;
+
+      if (isRackOrFloorBay) {
+        return (
+          <group key={`occupied-${slot.key}`}>
+            {palletClone ? (
+              <primitive
+                object={palletClone}
+                position={[slot.slotX, slot.deckY, 0]}
+                scale={[1, 1, 1]}
+              />
+            ) : (
+              <ProceduralEuroPallet
+                position={[slot.slotX, slot.deckY, 0]}
+                isDragging={isDragging}
+              />
+            )}
+
+            {toteClone ? (
+              <primitive
+                object={toteClone}
+                position={[slot.slotX, slot.deckY + EURO_PALLET_HEIGHT, 0]}
+                scale={[1, 1, 1]}
+              />
+            ) : (
+              <ProceduralCargoStack
+                position={[slot.slotX, slot.deckY + EURO_PALLET_HEIGHT, 0]}
+                scale={[1, 1, 1]}
+                isDragging={isDragging}
+              />
+            )}
+          </group>
+        );
+      }
+
+      if (unit.kind === 'pallet') {
+        return toteClone ? (
+          <primitive
+            key={`occupied-${slot.key}`}
+            object={toteClone}
+            position={[0, EURO_PALLET_HEIGHT, 0]}
+            scale={[1, 1, 1]}
+          />
+        ) : (
+          <ProceduralCargoStack
+            key={`occupied-${slot.key}`}
+            position={[0, EURO_PALLET_HEIGHT, 0]}
+            scale={[1, 1, 1]}
+            isDragging={isDragging}
+          />
+        );
+      }
+
+      const cargoScale: [number, number, number] =
+        unit.kind === 'shelf' ? [0.55, 0.45, 0.45] : [0.65, 0.55, 0.4];
+      const cargoPos: [number, number, number] = [slot.slotX, slot.deckY + 0.02, 0];
+
+      return toteClone ? (
+        <primitive
+          key={`occupied-${slot.key}`}
+          object={toteClone}
+          position={cargoPos}
+          scale={cargoScale}
+        />
+      ) : (
+        <ProceduralCargoStack
+          key={`occupied-${slot.key}`}
+          position={cargoPos}
+          scale={cargoScale}
+          isDragging={isDragging}
+        />
+      );
+    });
+
+  const renderSlotHighlights = () =>
+    highlightSpecs.map((spec) => (
+      <group key={`highlight-${spec.key}`}>
+        <mesh position={[spec.slotX, spec.deckY + 0.012, 0]}>
+          <boxGeometry args={[spec.plateW, 0.024, spec.plateD]} />
+          <PulsingStandardMaterial
+            color="#FBBF24"
+            emissiveColor="#FBBF24"
+            baseIntensity={0.85}
+            roughness={0.3}
+            metalness={0.15}
+            transparent
+            opacity={isDragging ? 0.42 : 0.85}
+          />
+        </mesh>
+        <mesh
+          position={[spec.slotX, spec.deckY + spec.volumeBottomOffset + spec.volumeH / 2, 0]}
+        >
+          <boxGeometry args={[spec.plateW, spec.volumeH, spec.plateD]} />
+          <PulsingStandardMaterial
+            color="#FBBF24"
+            emissiveColor="#FBBF24"
+            baseIntensity={0.75}
+            roughness={0.35}
+            metalness={0.1}
+            transparent
+            opacity={isDragging ? 0.16 : 0.28}
+            depthWrite={false}
+          />
+        </mesh>
+      </group>
+    ));
 
   const ringBorder = 0.035;
   const ringW = w + 0.14;
@@ -514,61 +894,8 @@ export function StorageUnitMesh({
       onPointerDown={handlePointerDown}
     >
       {renderStructure()}
-
-      {toteClones
-        ? cargoBoxes.map((box, idx) => {
-            const deckTopY = box.position[1] - box.size[1] / 2;
-            const toteScale: [number, number, number] = [
-              box.size[0] / TOTE_MODEL_SIZE.x,
-              box.size[1] / TOTE_MODEL_SIZE.y,
-              box.size[2] / TOTE_MODEL_SIZE.z,
-            ];
-
-            return (
-              <group key={box.key}>
-                <primitive
-                  object={toteClones[idx]}
-                  position={[box.position[0], deckTopY, box.position[2]]}
-                  scale={toteScale}
-                />
-                {box.highlighted && (
-                  <mesh position={box.position}>
-                    <boxGeometry
-                      args={[box.size[0] + 0.032, box.size[1] + 0.032, box.size[2] + 0.032]}
-                    />
-                    <PulsingStandardMaterial
-                      color="#FBBF24"
-                      emissiveColor="#FBBF24"
-                      baseIntensity={0.8}
-                      roughness={0.35}
-                      metalness={0.1}
-                      transparent
-                      opacity={isDragging ? 0.28 : 0.42}
-                      depthWrite={false}
-                    />
-                  </mesh>
-                )}
-              </group>
-            );
-          })
-        : cargoBoxes.map((box) => (
-            <mesh key={box.key} position={box.position}>
-              <boxGeometry args={box.size} />
-              {box.highlighted ? (
-                <PulsingStandardMaterial
-                  color="#FBBF24"
-                  emissiveColor="#FBBF24"
-                  baseIntensity={0.75}
-                  roughness={0.65}
-                  metalness={0.08}
-                  transparent={isDragging}
-                  opacity={opacity}
-                />
-              ) : (
-                renderSolidMaterial(box.color, 0.65, 0.08)
-              )}
-            </mesh>
-          ))}
+      {renderOccupiedCargo()}
+      {renderSlotHighlights()}
 
       {selected && (
         <group position={[0, 0.012, 0]}>

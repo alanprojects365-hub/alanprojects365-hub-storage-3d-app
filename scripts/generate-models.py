@@ -206,80 +206,180 @@ def finalize_and_export(
 
 
 def build_rack() -> tuple[int, int, tuple[float, float, float]]:
-    """2.0m X, 0.8m Y, 2.2m Z industrial pallet rack with L-angle posts and 4 decks."""
+    """2.80m X, 1.20m Y, 3.80m Z 3-Euro-pallet industrial Palettenregal with open ground bay."""
     clear_scene()
-    steel_mat = create_pbr_material("RackSteel", "#334155", metallic=0.75, roughness=0.35)
-    deck_mat = create_pbr_material("RackDeckBlue", "#2563EB", metallic=0.30, roughness=0.45)
-    beam_mat = create_pbr_material("RackBeamBlue", "#1D4ED8", metallic=0.40, roughness=0.40)
-    foot_mat = create_pbr_material("RackRubberFoot", "#0F172A", metallic=0.05, roughness=0.85)
-    rivet_mat = create_pbr_material("RackRivetMetal", "#94A3B8", metallic=0.85, roughness=0.28)
+    upright_mat = create_pbr_material("RackUprightBlue", "#1E3A8A", metallic=0.60, roughness=0.38)
+    brace_mat = create_pbr_material("RackGalvanizedSteel", "#94A3B8", metallic=0.75, roughness=0.35)
+    beam_mat = create_pbr_material("RackSafetyOrange", "#EA580C", metallic=0.35, roughness=0.42)
+    support_mat = create_pbr_material("RackSupportSteel", "#334155", metallic=0.65, roughness=0.40)
+    yellow_mat = create_pbr_material("RackSafetyYellow", "#FACC15", metallic=0.05, roughness=0.45)
 
     bm = bmesh.new()
-    w, d, h = 2.0, 0.8, 2.2
-    hx, hy = w / 2.0, d / 2.0
-    foot_h = 0.02
+    h = 3.80
+    frame_d = 1.10
+    frame_hy = frame_d * 0.5  # 0.55m -> uprights span Y=[-0.55, +0.55] inside 1.20m bay
+    post_w = 0.08
+    post_d = 0.07
+    upright_x = 1.36  # outer X = +/-1.40m (2.80m total), clear inner span = 2.64m
+    foot_h = 0.015
+    foot_d = 0.10
 
-    # 4 corner L-angle uprights + rubber footpads at z=0
-    corners = [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)]
-    for sx, sy in corners:
-        cx, cy = sx * hx, sy * hy
+    # Left & right dark-blue upright frames with base footplates, horizontal struts & zig-zag bracing
+    post_ys = [-(frame_hy - post_d * 0.5), frame_hy - post_d * 0.5]
+    foot_ys = [-(frame_hy - foot_d * 0.5), frame_hy - foot_d * 0.5]
+    for sx in (-1.0, 1.0):
+        px = sx * upright_x
+        for fy, py in zip(foot_ys, post_ys):
+            add_box(
+                bm,
+                center=(px, fy, foot_h * 0.5),
+                size=(post_w, foot_d, foot_h),
+                mat_index=1,
+            )
+            add_box(
+                bm,
+                center=(px, py, foot_h + (h - foot_h) * 0.5),
+                size=(post_w, post_d, h - foot_h),
+                mat_index=0,
+            )
+
+        # Horizontal struts between front and back posts
+        for cz in (0.25, 1.30, 2.55, 3.65):
+            add_box(
+                bm,
+                center=(px, 0.0, cz),
+                size=(0.036, frame_d - post_d * 2.0, 0.036),
+                mat_index=1,
+            )
+
+        # Galvanized zig-zag diagonal bracing
+        brace_y = frame_hy - post_d * 0.5
+        brace_zs = (0.25, 0.80, 1.35, 1.95, 2.55, 3.10, 3.65)
+        for idx in range(len(brace_zs) - 1):
+            y1 = -brace_y if idx % 2 == 0 else brace_y
+            y2 = brace_y if idx % 2 == 0 else -brace_y
+            add_strut_between(
+                bm,
+                (px, y1, brace_zs[idx]),
+                (px, y2, brace_zs[idx + 1]),
+                thickness=0.026,
+                depth=0.024,
+                mat_index=1,
+            )
+
+    # Open ground bay: safety-yellow painted floor slot guide lines marking 3 x (0.80m x 1.20m) slots
+    slot_xs = (-0.88, 0.0, 0.88)
+    slot_w, slot_d = 0.80, 1.20
+    line_w = 0.032
+    line_h = 0.008
+    line_z = 0.004
+    for sx_pos in slot_xs:
+        for sy in (-1.0, 1.0):
+            add_box(
+                bm,
+                center=(sx_pos, sy * (slot_d * 0.5 - line_w * 0.5), line_z),
+                size=(slot_w, line_w, line_h),
+                mat_index=4,
+            )
+        for sx in (-1.0, 1.0):
+            add_box(
+                bm,
+                center=(sx_pos + sx * (slot_w * 0.5 - line_w * 0.5), 0.0, line_z),
+                size=(line_w, slot_d - line_w * 2.0, line_h),
+                mat_index=4,
+            )
+
+    # 2 pairs of safety-orange box crossbeams (Level 2 top at z=1.30m, Level 3 top at z=2.55m)
+    beam_span = 2.64
+    beam_h = 0.11
+    beam_d = 0.06
+    beam_y = 0.50
+    support_h = 0.04
+    support_d = beam_d + beam_y * 2.0 - 0.02  # spans cleanly between front & back beams
+
+    for top_z in (1.30, 2.55):
+        beam_cz = top_z - beam_h * 0.5
+        for sy in (-1.0, 1.0):
+            add_box(
+                bm,
+                center=(0.0, sy * beam_y, beam_cz),
+                size=(beam_span, beam_d, beam_h),
+                mat_index=2,
+            )
+            # End connector plates hooking into upright frames
+            for sx in (-1.0, 1.0):
+                add_box(
+                    bm,
+                    center=(sx * (beam_span * 0.5 - 0.015), sy * beam_y, beam_cz),
+                    size=(0.030, beam_d + 0.016, beam_h + 0.030),
+                    mat_index=3,
+                )
+
+        # 3 dark-steel pallet support bars per level spanning front-to-back beam
+        for sx_pos in slot_xs:
+            add_box(
+                bm,
+                center=(sx_pos, 0.0, top_z - support_h * 0.5),
+                size=(0.09, support_d, support_h),
+                mat_index=3,
+            )
+
+    return finalize_and_export(
+        "rack", bm, [upright_mat, brace_mat, beam_mat, support_mat, yellow_mat]
+    )
+
+
+def build_floor_bay() -> tuple[int, int, tuple[float, float, float]]:
+    """2.80m X, 1.20m Y, 0.012m Z 3-Euro-pallet ground floor lane with safety-yellow lines."""
+    clear_scene()
+    yellow_mat = create_pbr_material("FloorBayYellow", "#FACC15", metallic=0.05, roughness=0.45)
+    mat_fill = create_pbr_material("FloorBayMat", "#1E293B", metallic=0.05, roughness=0.85)
+
+    bm = bmesh.new()
+    w, d, h = 2.80, 1.20, 0.012
+    hx, hy = w * 0.5, d * 0.5
+    border_w = 0.05
+    divider_w = 0.04
+    inner_d = d - border_w * 2.0
+
+    # Subtle dark-charcoal anti-slip mat fill (z = 0..0.006m, center z = 0.003m)
+    add_box(
+        bm,
+        center=(0.0, 0.0, 0.003),
+        size=(w - border_w * 2.0, inner_d, 0.006),
+        mat_index=1,
+    )
+
+    # Crisp safety-yellow outer perimeter border (2.80m x 1.20m, z = 0..0.012m)
+    for sy in (-1.0, 1.0):
         add_box(
             bm,
-            center=(cx - sx * 0.032, cy - sy * 0.032, foot_h * 0.5),
-            size=(0.064, 0.064, foot_h),
-            mat_index=3,
+            center=(0.0, sy * (hy - border_w * 0.5), h * 0.5),
+            size=(w, border_w, h),
+            mat_index=0,
         )
-        add_l_angle_post(
+    for sx in (-1.0, 1.0):
+        add_box(
             bm,
-            corner_x=cx,
-            corner_y=cy,
-            sign_x=sx,
-            sign_y=sy,
-            z_min=foot_h,
-            z_max=h,
-            leg_width=0.06,
-            thickness=0.014,
+            center=(sx * (hx - border_w * 0.5), 0.0, h * 0.5),
+            size=(border_w, inner_d, h),
             mat_index=0,
         )
 
-    # Side horizontal crossbars & diagonal braces (left & right ends)
-    for sx in (-1.0, 1.0):
-        px = sx * (hx - 0.015)
-        for cz in (0.38, 1.15, 1.95):
-            add_box(bm, center=(px, 0.0, cz), size=(0.022, d - 0.05, 0.026), mat_index=0)
-        # Zig-zag side diagonal braces
-        add_strut_between(bm, (px, -hy + 0.03, 0.38), (px, hy - 0.03, 1.15), 0.022, 0.018, 0)
-        add_strut_between(bm, (px, hy - 0.03, 1.15), (px, -hy + 0.03, 1.95), 0.022, 0.018, 0)
+    # 2 internal vertical divider stripes between 3 parallel 0.80m slots (x = -0.88, 0, +0.88)
+    for dx in (-0.44, 0.44):
+        add_box(
+            bm,
+            center=(dx, 0.0, h * 0.5),
+            size=(divider_w, inner_d, h),
+            mat_index=0,
+        )
 
-    # 4 riveted blue powder-coated steel decks aligned with StorageUnitMesh shelf levels
-    min_z = min(0.16, h * 0.12)
-    max_z = max(min_z + 0.1, h * 0.78)
-    levels = 4
-    deck_zs = [min_z + ((max_z - min_z) * i) / (levels - 1) for i in range(levels)]
-
-    deck_w = w - 0.032
-    deck_d = d - 0.048
-    beam_h = 0.052
-    beam_t = 0.024
-
-    for dz in deck_zs:
-        # Steel deck surface (top sits at dz + 0.015)
-        add_box(bm, center=(0.0, 0.0, dz), size=(deck_w, deck_d, 0.030), mat_index=1)
-        # Front & back C-channel beam lips
-        for sy in (-1.0, 1.0):
-            by = sy * (hy - beam_t * 0.5 - 0.004)
-            add_box(bm, center=(0.0, by, dz - 0.011), size=(w - 0.028, beam_t, beam_h), mat_index=2)
-            # Corner rivet/connector brackets
-            for sx in (-1.0, 1.0):
-                rx = sx * (hx - 0.048)
-                ry = sy * (hy - 0.008)
-                add_box(bm, center=(rx, ry, dz - 0.011), size=(0.048, 0.012, beam_h + 0.014), mat_index=4)
-
-    return finalize_and_export("rack", bm, [steel_mat, deck_mat, beam_mat, foot_mat, rivet_mat])
+    return finalize_and_export("floor-bay", bm, [yellow_mat, mat_fill])
 
 
 def build_shelf() -> tuple[int, int, tuple[float, float, float]]:
-    """1.4m X, 0.6m Y, 1.8m Z sleek modern emerald/slate workshop cabinet shelving."""
+    """1.60m X, 0.80m Y, 2.00m Z Euro-module workshop shelving open toward -Y (+Z in Three.js)."""
     clear_scene()
     slate_mat = create_pbr_material("ShelfSlate", "#334155", metallic=0.40, roughness=0.45)
     dark_slate_mat = create_pbr_material("ShelfDarkSlate", "#1E293B", metallic=0.35, roughness=0.50)
@@ -287,16 +387,21 @@ def build_shelf() -> tuple[int, int, tuple[float, float, float]]:
     emerald_trim_mat = create_pbr_material("ShelfEmeraldTrim", "#047857", metallic=0.25, roughness=0.45)
 
     bm = bmesh.new()
-    w, d, h = 1.4, 0.6, 1.8
+    w, d, h = 1.60, 0.80, 2.00
     hx, hy = w / 2.0, d / 2.0
-    panel_t = 0.036
-    back_t = 0.026
-    plinth_h = 0.075
+    panel_t = 0.040
+    back_t = 0.030
+    plinth_h = 0.080
     inner_w = w - panel_t * 2.0
     inner_d = d - back_t
 
     # Plinth base at z=0
-    add_box(bm, center=(0.0, -0.01, plinth_h * 0.5), size=(inner_w, d - 0.04, plinth_h), mat_index=1)
+    add_box(
+        bm,
+        center=(0.0, -0.015, plinth_h * 0.5),
+        size=(inner_w, d - 0.05, plinth_h),
+        mat_index=1,
+    )
 
     # Left & right sturdy side panels
     for sx in (-1.0, 1.0):
@@ -315,36 +420,29 @@ def build_shelf() -> tuple[int, int, tuple[float, float, float]]:
         mat_index=1,
     )
 
-    # 3 thick emerald shelf boards aligned with StorageUnitMesh shelf levels
-    min_z = min(0.16, h * 0.12)
-    max_z = max(min_z + 0.1, h * 0.78)
-    levels = 3
-    shelf_zs = [min_z + ((max_z - min_z) * i) / (levels - 1) for i in range(levels)]
-
+    # 3 thick emerald shelf boards with front trim bars (-Y open front)
+    shelf_zs = (0.24, 0.86, 1.48)
     for sz in shelf_zs:
         add_box(
             bm,
             center=(0.0, -back_t * 0.5, sz),
-            size=(inner_w, inner_d, 0.034),
+            size=(inner_w, inner_d, 0.036),
             mat_index=2,
         )
-        # Front edge trim bar (-Y in Blender exports to +Z front in glTF +Y Up)
         add_box(
             bm,
             center=(0.0, -(hy - 0.012), sz - 0.004),
-            size=(inner_w, 0.024, 0.042),
+            size=(inner_w, 0.024, 0.044),
             mat_index=3,
         )
 
-    # Top cabinet cap & raised top lip edge
-    top_cap_t = 0.034
+    # Top cabinet cap & front top lip edge
     add_box(
         bm,
-        center=(0.0, -back_t * 0.5, h - 0.035),
-        size=(inner_w, inner_d, top_cap_t),
+        center=(0.0, -back_t * 0.5, h - 0.036),
+        size=(inner_w, inner_d, 0.036),
         mat_index=0,
     )
-    # Front top lip edge
     add_box(
         bm,
         center=(0.0, -(hy - 0.015), h - 0.012),
@@ -358,65 +456,58 @@ def build_shelf() -> tuple[int, int, tuple[float, float, float]]:
 
 
 def build_pallet() -> tuple[int, int, tuple[float, float, float]]:
-    """1.2m X, 1.0m Y, 0.4m Z authentic Euro-pallet with runners, spacers, stringers, and deck."""
+    """0.80m X, 1.20m Y, 0.144m Z authentic EPAL 1 Euro-pallet (longitudinal storage orientation)."""
     clear_scene()
-    wood_light = create_pbr_material("PalletWoodLight", "#B45309", metallic=0.0, roughness=0.80)
-    wood_dark = create_pbr_material("PalletWoodDark", "#92400E", metallic=0.0, roughness=0.82)
-    wood_block = create_pbr_material("PalletSpacerBlock", "#78350F", metallic=0.0, roughness=0.85)
+    wood_light = create_pbr_material("PalletPineLight", "#C28B4E", metallic=0.0, roughness=0.78)
+    wood_mid = create_pbr_material("PalletPineMid", "#A87239", metallic=0.0, roughness=0.78)
+    wood_block = create_pbr_material("PalletPineBlock", "#8C5A2B", metallic=0.0, roughness=0.78)
 
     bm = bmesh.new()
-    w, d, h = 1.2, 1.0, 0.4
-    hx, hy = w / 2.0, d / 2.0
+    w, d, h = 0.80, 1.20, 0.144
+    runner_h = 0.022
+    block_h = 0.078
+    stringer_h = 0.022
+    deck_h = h - (runner_h + block_h + stringer_h)  # 0.022m
 
-    runner_h = 0.05
-    block_h = 0.22
-    stringer_h = 0.07
-    deck_h = h - (runner_h + block_h + stringer_h)  # 0.06m
+    col_xs = (-0.35, 0.0, 0.35)
+    row_ys = (-0.5275, 0.0, 0.5275)
 
-    col_w = 0.14
-    col_xs = [-(hx - col_w * 0.5), 0.0, hx - col_w * 0.5]
-    row_d = 0.14
-    row_ys = [-(hy - row_d * 0.5), 0.0, hy - row_d * 0.5]
-
-    # 3 bottom runner boards along Y
+    # 3 bottom runner boards along Y (0.10m x 1.20m x 0.022m)
     for rx in col_xs:
-        add_box(bm, center=(rx, 0.0, runner_h * 0.5), size=(col_w, d, runner_h), mat_index=1)
+        add_box(bm, center=(rx, 0.0, runner_h * 0.5), size=(0.10, d, runner_h), mat_index=1)
 
-    # 9 corner/center spacer blocks
+    # 9 wooden spacer blocks (0.10m x 0.145m x 0.078m)
     z_block = runner_h + block_h * 0.5
     for rx in col_xs:
         for ry in row_ys:
-            add_box(bm, center=(rx, ry, z_block), size=(col_w, row_d, block_h), mat_index=2)
+            add_box(bm, center=(rx, ry, z_block), size=(0.10, 0.145, block_h), mat_index=2)
 
-    # 3 cross stringers along X
+    # 3 transverse stringer boards along X (0.80m x 0.145m x 0.022m)
     z_stringer = runner_h + block_h + stringer_h * 0.5
     for ry in row_ys:
-        add_box(bm, center=(0.0, ry, z_stringer), size=(w, row_d, stringer_h), mat_index=1)
+        add_box(bm, center=(0.0, ry, z_stringer), size=(w, 0.145, stringer_h), mat_index=1)
 
-    # 5 slatted timber top deck boards along Y
-    plank_count = 5
-    plank_w = 0.175
-    span = w - plank_w
+    # 5 top deck boards along Y (0.12m x 1.20m x 0.022m evenly spaced across X=[-0.34, +0.34])
     z_deck = runner_h + block_h + stringer_h + deck_h * 0.5
-    for idx in range(plank_count):
-        px = -span * 0.5 + (span * idx) / (plank_count - 1)
+    deck_xs = (-0.34, -0.17, 0.0, 0.17, 0.34)
+    for idx, px in enumerate(deck_xs):
         mat_idx = 0 if idx % 2 == 0 else 1
-        add_box(bm, center=(px, 0.0, z_deck), size=(plank_w, d, deck_h), mat_index=mat_idx)
+        add_box(bm, center=(px, 0.0, z_deck), size=(0.12, d, deck_h), mat_index=mat_idx)
 
-    return finalize_and_export("pallet", bm, [wood_light, wood_dark, wood_block])
+    return finalize_and_export("pallet", bm, [wood_light, wood_mid, wood_block])
 
 
 def build_bin() -> tuple[int, int, tuple[float, float, float]]:
-    """0.8m X, 0.8m Y, 0.7m Z heavy-duty purple storage crate with hollow interior & collar."""
+    """0.80m X, 0.60m Y, 0.70m Z Half-Euro industrial crate with hollow interior & collar."""
     clear_scene()
     purple_main = create_pbr_material("BinPurple", "#7C3AED", metallic=0.05, roughness=0.50)
     purple_rim = create_pbr_material("BinPurpleRim", "#6D28D9", metallic=0.08, roughness=0.42)
     indigo_handle = create_pbr_material("BinIndigoHandle", "#4C1D95", metallic=0.10, roughness=0.55)
 
     bm = bmesh.new()
-    w, d, h = 0.8, 0.8, 0.7
+    w, d, h = 0.80, 0.60, 0.70
     body_w = 0.74
-    body_d = 0.74
+    body_d = 0.54
     wall_t = 0.045
     floor_t = 0.055
     rim_h = 0.065
@@ -425,12 +516,11 @@ def build_bin() -> tuple[int, int, tuple[float, float, float]]:
     # Bottom floor
     add_box(bm, center=(0.0, 0.0, floor_t * 0.5), size=(body_w, body_d, floor_t), mat_index=0)
 
-    # 4 outer walls rising from floor_t to wall_h (hollow recessed interior)
+    # 4 outer walls rising from floor_t to wall_h
     side_wall_h = wall_h - floor_t
     side_wall_z = floor_t + side_wall_h * 0.5
     inner_span_y = body_d - wall_t * 2.0
 
-    # Front/back walls (full body_w)
     for sy in (-1.0, 1.0):
         add_box(
             bm,
@@ -438,7 +528,6 @@ def build_bin() -> tuple[int, int, tuple[float, float, float]]:
             size=(body_w, wall_t, side_wall_h),
             mat_index=0,
         )
-    # Left/right walls (between front & back)
     for sx in (-1.0, 1.0):
         add_box(
             bm,
@@ -447,7 +536,7 @@ def build_bin() -> tuple[int, int, tuple[float, float, float]]:
             mat_index=0,
         )
 
-    # Reinforced upper collar rim (full 0.8m x 0.8m outer, hollow center)
+    # Reinforced upper collar rim (0.80m x 0.60m outer, hollow center)
     rim_t = 0.075
     rim_z = h - rim_h * 0.5
     for sy in (-1.0, 1.0):
@@ -465,98 +554,125 @@ def build_bin() -> tuple[int, int, tuple[float, float, float]]:
             mat_index=1,
         )
 
-    # Vertical structural side ribs (3 per side)
+    # Vertical structural side ribs (3 on front/back, 2 flanking carry handles on left/right)
     rib_h = wall_h - 0.04
     rib_z = 0.02 + rib_h * 0.5
-    for offset in (-0.20, 0.0, 0.20):
+    for offset_x in (-0.20, 0.0, 0.20):
         for sy in (-1.0, 1.0):
             add_box(
                 bm,
-                center=(offset, sy * (body_d * 0.5 + 0.008), rib_z),
+                center=(offset_x, sy * (body_d * 0.5 + 0.008), rib_z),
                 size=(0.04, 0.016, rib_h),
                 mat_index=1,
             )
+    for offset_y in (-0.16, 0.16):
         for sx in (-1.0, 1.0):
             add_box(
                 bm,
-                center=(sx * (body_w * 0.5 + 0.008), offset, rib_z),
+                center=(sx * (body_w * 0.5 + 0.008), offset_y, rib_z),
                 size=(0.016, 0.04, rib_h),
                 mat_index=1,
             )
 
     # Recessed carry handles on left/right sides
     for sx in (-1.0, 1.0):
-        hx_pos = sx * (body_w * 0.5 + 0.006)
-        # Dark recessed grip backing
-        add_box(bm, center=(hx_pos, 0.0, 0.50), size=(0.014, 0.22, 0.075), mat_index=2)
-        # Upper handle lip
-        add_box(bm, center=(sx * (body_w * 0.5 + 0.016), 0.0, 0.545), size=(0.022, 0.24, 0.024), mat_index=1)
+        add_box(
+            bm,
+            center=(sx * (body_w * 0.5 + 0.006), 0.0, 0.50),
+            size=(0.014, 0.20, 0.075),
+            mat_index=2,
+        )
+        add_box(
+            bm,
+            center=(sx * (body_w * 0.5 + 0.016), 0.0, 0.545),
+            size=(0.022, 0.22, 0.024),
+            mat_index=1,
+        )
 
     return finalize_and_export("bin", bm, [purple_main, purple_rim, indigo_handle])
 
 
 def build_tote() -> tuple[int, int, tuple[float, float, float]]:
-    """0.36m X, 0.32m Y, 0.24m Z corrugated cargo box / tote with lid seam and tape."""
+    """0.74m X, 1.12m Y, 0.72m Z Euro-pallet stacked cargo load (2x2x2 corrugated cartons)."""
     clear_scene()
-    cardboard_mat = create_pbr_material("ToteCardboard", "#D97706", metallic=0.0, roughness=0.75)
-    tape_mat = create_pbr_material("ToteTape", "#92400E", metallic=0.0, roughness=0.45)
-    label_mat = create_pbr_material("ToteLabel", "#FEF3C7", metallic=0.0, roughness=0.70)
+    cardboard_a = create_pbr_material("CargoCardboardA", "#D4954E", metallic=0.0, roughness=0.76)
+    cardboard_b = create_pbr_material("CargoCardboardB", "#C2833E", metallic=0.0, roughness=0.78)
+    tape_mat = create_pbr_material("CargoTape", "#854D0E", metallic=0.0, roughness=0.45)
+    label_mat = create_pbr_material("CargoLabel", "#F8FAFC", metallic=0.0, roughness=0.65)
+    strap_mat = create_pbr_material("CargoStrap", "#0F172A", metallic=0.15, roughness=0.42)
 
     bm = bmesh.new()
-    w, d, h = 0.36, 0.32, 0.24
-    body_w = 0.352
-    body_d = 0.312
-    body_h = 0.208
-    lid_h = 0.028
+    w, d, h = 0.74, 1.12, 0.72
+    gap_x = 0.012
+    gap_y = 0.016
+    gap_z = 0.006
+    strap_t = 0.005
 
-    # Main corrugated box body
-    add_box(bm, center=(0.0, 0.0, body_h * 0.5), size=(body_w, body_d, body_h), mat_index=0)
+    bx = (w - gap_x) * 0.5  # 0.364m -> outer X = +/-0.370m (0.74m)
+    by = (d - strap_t * 2.0 - gap_y) * 0.5  # 0.547m -> carton Y = +/-0.555m, strap Y = +/-0.560m (1.12m)
+    bz = (h - strap_t - gap_z) * 0.5  # 0.3545m -> top carton = 0.715m, strap top = 0.720m
 
-    # Two slightly overlapping top lid flaps with visible center seam
-    flap_w = (w - 0.004) * 0.5
-    flap_z = body_h + lid_h * 0.5
-    for sx in (-1.0, 1.0):
+    xs = (-(bx * 0.5 + gap_x * 0.5), bx * 0.5 + gap_x * 0.5)
+    ys = (-(by * 0.5 + gap_y * 0.5), by * 0.5 + gap_y * 0.5)
+    zs = (bz * 0.5, bz + gap_z + bz * 0.5)
+
+    # 2x2x2 tidy stacked corrugated cartons with subtle seams & alternating tones
+    for zi, cz in enumerate(zs):
+        for yi, cy in enumerate(ys):
+            for xi, cx in enumerate(xs):
+                mat_idx = 0 if (xi + yi + zi) % 2 == 0 else 1
+                add_box(bm, center=(cx, cy, cz), size=(bx, by, bz), mat_index=mat_idx)
+
+    # Top packing tape strips along Y on each of the 4 top cartons
+    top_carton_z = zs[1] + bz * 0.5
+    tape_h = 0.003
+    for cx in xs:
+        for cy in ys:
+            add_box(
+                bm,
+                center=(cx, cy, top_carton_z + tape_h * 0.5),
+                size=(0.052, by, tape_h),
+                mat_index=2,
+            )
+
+    # White shipping labels on front (-Y) and back (+Y) cartons
+    front_y = -(d * 0.5 - strap_t) - 0.0015
+    back_y = (d * 0.5 - strap_t) + 0.0015
+    for cx, cz in ((xs[0], zs[1]), (xs[1], zs[0])):
+        add_box(bm, center=(cx, front_y, cz), size=(0.105, 0.003, 0.070), mat_index=3)
+    for cx, cz in ((xs[0], zs[0]), (xs[1], zs[1])):
+        add_box(bm, center=(cx, back_y, cz), size=(0.105, 0.003, 0.070), mat_index=3)
+
+    # 2 dark strapping bands wrapping around both carton columns along Y and Z
+    strap_w = 0.022
+    for cx in xs:
+        # Top strap (reaches z=0.720m)
         add_box(
             bm,
-            center=(sx * (flap_w * 0.5 + 0.002), 0.0, flap_z),
-            size=(flap_w, d, lid_h),
-            mat_index=0,
+            center=(cx, 0.0, h - strap_t * 0.5),
+            size=(strap_w, d, strap_t),
+            mat_index=4,
         )
+        # Front & back vertical straps (reach y=+/-0.560m, z=0..0.720m)
+        for sy in (-1.0, 1.0):
+            add_box(
+                bm,
+                center=(cx, sy * (d * 0.5 - strap_t * 0.5), h * 0.5),
+                size=(strap_w, strap_t, h),
+                mat_index=4,
+            )
 
-    # Darker packing tape strip across the top seam + short side fold tabs
-    tape_t = 0.004
-    tape_w = 0.055
-    add_box(
-        bm,
-        center=(0.0, 0.0, h - tape_t * 0.5),
-        size=(w, tape_w, tape_t),
-        mat_index=1,
+    return finalize_and_export(
+        "tote", bm, [cardboard_a, cardboard_b, tape_mat, label_mat, strap_mat]
     )
-    for sx in (-1.0, 1.0):
-        add_box(
-            bm,
-            center=(sx * (w * 0.5 - tape_t * 0.5), 0.0, h - 0.022),
-            size=(tape_t, tape_w, 0.044),
-            mat_index=1,
-        )
-
-    # Front shipping label patch
-    add_box(
-        bm,
-        center=(0.0, -(body_d * 0.5 + 0.0015), 0.115),
-        size=(0.095, 0.003, 0.062),
-        mat_index=2,
-    )
-
-    return finalize_and_export("tote", bm, [cardboard_mat, tape_mat, label_mat])
 
 
 def main() -> None:
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    builders = [build_rack, build_shelf, build_pallet, build_bin, build_tote]
-    names = ["rack", "shelf", "pallet", "bin", "tote"]
+    builders = [build_rack, build_floor_bay, build_shelf, build_pallet, build_bin, build_tote]
+    names = ["rack", "floor-bay", "shelf", "pallet", "bin", "tote"]
 
-    print("=== Generating GLB Storage Assets ===")
+    print("=== Generating Euro-Standard GLB Storage Assets ===")
     for name, builder in zip(names, builders):
         byte_size, tri_count, dims = builder()
         print(

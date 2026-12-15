@@ -6,7 +6,15 @@ import {
   createOrderOut,
   createRoomWorkspace,
   createStarterState,
+  EURO_GRID_STEP,
+  EURO_PALLET_DEPTH,
+  EURO_PALLET_HEIGHT,
+  EURO_PALLET_WIDTH,
+  EURO_RACK_BAY_WIDTH,
+  EURO_RACK_BEAM_HEIGHTS,
+  EURO_RACK_SLOT_OFFSETS_X,
   findFirstValidPlacement,
+  formatSlotAddress,
   fulfillOrderOut,
   getEffectiveFootprint,
   getHighlightedSlotsForOrder,
@@ -40,6 +48,8 @@ const rackA: StorageUnit = {
   dimensions: { x: 2, y: 2.2, z: 0.8 },
   rotationDeg: 0,
   shelfLevels: 4,
+  slotsPerLevel: 3,
+  hasGroundLevel: true,
 };
 
 describe('3D storage placement domain', () => {
@@ -47,6 +57,8 @@ describe('3D storage placement domain', () => {
     expect(snapToGrid(1.24, 0.5)).toBe(1);
     expect(snapToGrid(1.26, 0.5)).toBe(1.5);
     expect(snapToGrid(-0.74, 0.5)).toBe(-0.5);
+    expect(snapToGrid(0.55, 0.2)).toBe(0.6);
+    expect(snapToGrid(-0.55, 0.2)).toBe(-0.6);
     expect(snapToGrid(1.234, 0)).toBe(1.234);
     expect(snapToGrid(1.234, -0.5)).toBe(1.234);
   });
@@ -144,7 +156,7 @@ describe('3D storage placement domain', () => {
 });
 
 describe('inventory check-in and order-out domain', () => {
-  it('merges duplicate SKU check-ins in the same shelf slot and separates different slots', () => {
+  it('merges duplicate SKU check-ins in the same shelf and pallet slot and separates different slots', () => {
     const initial: InventoryItem[] = [];
     const first = checkInItem(initial, {
       id: 'item-1',
@@ -162,22 +174,39 @@ describe('inventory check-in and order-out domain', () => {
       quantity: 3,
       unitId: 'rack-a',
       shelfLevel: 1,
+      palletSlot: 1,
       checkedInAtIso: '2026-12-14T11:00:00Z',
     });
-    const differentLevel = checkInItem(merged, {
+    const differentSlot = checkInItem(merged, {
       id: 'item-3',
+      sku: 'BOX-WINTER',
+      name: 'Winter Gear Tote',
+      quantity: 4,
+      unitId: 'rack-a',
+      shelfLevel: 1,
+      palletSlot: 2,
+      checkedInAtIso: '2026-12-14T11:30:00Z',
+    });
+    const differentLevel = checkInItem(differentSlot, {
+      id: 'item-4',
       sku: 'BOX-WINTER',
       name: 'Winter Gear Tote',
       quantity: 1,
       unitId: 'rack-a',
       shelfLevel: 2,
+      palletSlot: 2,
       checkedInAtIso: '2026-12-14T12:00:00Z',
     });
 
     expect(merged).toHaveLength(1);
     expect(merged[0].quantity).toBe(5);
-    expect(differentLevel).toHaveLength(2);
-    expect(differentLevel[1].shelfLevel).toBe(2);
+    expect(merged[0].palletSlot).toBe(1);
+    expect(differentSlot).toHaveLength(2);
+    expect(differentSlot[1].palletSlot).toBe(2);
+    expect(differentSlot[1].quantity).toBe(4);
+    expect(differentLevel).toHaveLength(3);
+    expect(differentLevel[2].shelfLevel).toBe(2);
+    expect(differentLevel[2].palletSlot).toBe(2);
   });
 
   it('rejects non-positive check-in quantities', () => {
@@ -275,50 +304,155 @@ describe('inventory check-in and order-out domain', () => {
 });
 
 describe('extended storage presets, placement helpers, and order-out helpers', () => {
-  it('provides expected presets, default room, and valid starter state', () => {
+  it('provides Euro-pallet constants, presets, default room, and valid starter state', () => {
+    expect(EURO_PALLET_WIDTH).toBe(0.8);
+    expect(EURO_PALLET_DEPTH).toBe(1.2);
+    expect(EURO_PALLET_HEIGHT).toBe(0.144);
+    expect(EURO_RACK_BAY_WIDTH).toBe(2.8);
+    expect(EURO_GRID_STEP).toBe(0.2);
+    expect(EURO_RACK_SLOT_OFFSETS_X).toEqual([-0.88, 0, 0.88]);
+    expect(EURO_RACK_BEAM_HEIGHTS).toEqual([0, 1.3, 2.55]);
+
     expect(UNIT_PRESETS.rack).toEqual({
-      labelPrefix: 'Rack',
-      dimensions: { x: 2, y: 2.2, z: 0.8 },
-      shelfLevels: 4,
-      color: '#3B82F6',
+      labelPrefix: 'Euro Rack',
+      dimensions: { x: 2.8, y: 3.8, z: 1.2 },
+      shelfLevels: 3,
+      slotsPerLevel: 3,
+      hasGroundLevel: true,
+      color: '#2563EB',
     });
-    expect(UNIT_PRESETS.shelf.shelfLevels).toBe(3);
-    expect(UNIT_PRESETS.pallet.color).toBe('#D97706');
-    expect(UNIT_PRESETS.bin.color).toBe('#8B5CF6');
+    expect(UNIT_PRESETS['floor-bay']).toEqual({
+      labelPrefix: 'Floor Lane',
+      dimensions: { x: 2.8, y: 1.2, z: 1.2 },
+      shelfLevels: 1,
+      slotsPerLevel: 3,
+      hasGroundLevel: true,
+      color: '#EAB308',
+    });
+    expect(UNIT_PRESETS.pallet).toEqual({
+      labelPrefix: 'Euro Pallet',
+      dimensions: { x: 0.8, y: 1.2, z: 1.2 },
+      shelfLevels: 1,
+      slotsPerLevel: 1,
+      hasGroundLevel: true,
+      color: '#D97706',
+    });
+    expect(UNIT_PRESETS.shelf).toEqual({
+      labelPrefix: 'Euro Shelf',
+      dimensions: { x: 1.6, y: 2.0, z: 0.8 },
+      shelfLevels: 3,
+      slotsPerLevel: 2,
+      hasGroundLevel: false,
+      color: '#10B981',
+    });
+    expect(UNIT_PRESETS.bin).toEqual({
+      labelPrefix: 'Euro Bin',
+      dimensions: { x: 0.8, y: 0.7, z: 0.6 },
+      shelfLevels: 1,
+      slotsPerLevel: 1,
+      hasGroundLevel: true,
+      color: '#8B5CF6',
+    });
 
     const defaultRoom = createDefaultRoom();
     expect(defaultRoom).toEqual({
       id: 'room-main',
-      name: 'Main Storage Room',
-      widthMeters: 6,
-      depthMeters: 4,
-      heightMeters: 3,
-      gridStepMeters: 0.5,
+      name: 'Main Euro Warehouse',
+      widthMeters: 10,
+      depthMeters: 8,
+      heightMeters: 4.5,
+      gridStepMeters: 0.2,
     });
 
     const starter = createStarterState();
-    expect(starter.units).toHaveLength(2);
-    expect(starter.units[0].label).toBe('Rack A1');
-    expect(starter.units[0].position).toEqual({ x: -1.5, y: 0, z: -1 });
-    expect(starter.units[1].label).toBe('Rack B1');
-    expect(starter.units[1].position).toEqual({ x: 1.5, y: 0, z: -1 });
+    expect(starter.units).toHaveLength(4);
+    expect(starter.units.map((u) => u.id)).toEqual(['rack-a1', 'rack-b1', 'floor-f1', 'pallet-p1']);
+    expect(starter.units[0]).toMatchObject({
+      label: 'Euro Rack A1',
+      position: { x: -2.0, y: 0, z: -2.6 },
+      slotsPerLevel: 3,
+      hasGroundLevel: true,
+    });
+    expect(starter.units[1]).toMatchObject({
+      label: 'Euro Rack B1',
+      position: { x: 2.0, y: 0, z: -2.6 },
+      slotsPerLevel: 3,
+      hasGroundLevel: true,
+    });
+    expect(starter.units[2]).toMatchObject({
+      label: 'Floor Lane F1',
+      kind: 'floor-bay',
+      position: { x: -2.0, y: 0, z: 1.6 },
+      slotsPerLevel: 3,
+      hasGroundLevel: true,
+    });
+    expect(starter.units[3]).toMatchObject({
+      label: 'Euro Pallet P1',
+      kind: 'pallet',
+      position: { x: 2.0, y: 0, z: 1.6 },
+      slotsPerLevel: 1,
+      hasGroundLevel: true,
+    });
     for (const unit of starter.units) {
       expect(canPlaceUnit(unit, starter.units, starter.room)).toEqual({ ok: true });
     }
-    expect(starter.inventory).toHaveLength(2);
+    expect(starter.inventory).toHaveLength(3);
     expect(starter.inventory[0]).toMatchObject({
+      id: 'item-winter-box',
       sku: 'BOX-WINTER',
       quantity: 3,
       unitId: 'rack-a1',
       shelfLevel: 1,
+      palletSlot: 1,
     });
     expect(starter.inventory[1]).toMatchObject({
+      id: 'item-cordless-drill',
       sku: 'TOOL-DRILL',
       quantity: 2,
-      unitId: 'rack-b1',
+      unitId: 'rack-a1',
       shelfLevel: 2,
+      palletSlot: 2,
+    });
+    expect(starter.inventory[2]).toMatchObject({
+      id: 'item-staging-crates',
+      sku: 'EUR-STAGE-01',
+      quantity: 4,
+      unitId: 'floor-f1',
+      shelfLevel: 1,
+      palletSlot: 2,
     });
     expect(starter.orders).toEqual([]);
+  });
+
+  it('formats slot addresses for Ground vs numbered levels and single vs multi-slot units', () => {
+    expect(
+      formatSlotAddress(
+        { label: 'Euro Rack A1', slotsPerLevel: 3, hasGroundLevel: true },
+        1,
+        2
+      )
+    ).toBe('Euro Rack A1 · Ground · Slot 2');
+    expect(
+      formatSlotAddress(
+        { label: 'Euro Rack A1', slotsPerLevel: 3, hasGroundLevel: true },
+        2,
+        3
+      )
+    ).toBe('Euro Rack A1 · Level 2 · Slot 3');
+    expect(
+      formatSlotAddress(
+        { label: 'Euro Pallet P1', slotsPerLevel: 1, hasGroundLevel: true },
+        1
+      )
+    ).toBe('Euro Pallet P1 · Ground');
+    expect(
+      formatSlotAddress(
+        { label: 'Euro Shelf S1', slotsPerLevel: 2, hasGroundLevel: false },
+        1,
+        2
+      )
+    ).toBe('Euro Shelf S1 · Level 1 · Slot 2');
+    expect(formatSlotAddress(undefined, 2, 1)).toBe('Level 2');
   });
 
   it('rotates a unit in 90-degree increments and rejects out-of-bounds or colliding rotations', () => {
@@ -384,37 +518,39 @@ describe('extended storage presets, placement helpers, and order-out helpers', (
 
   it('finds first valid placement using 0 deg then 90 deg and returns null when room is full', () => {
     const starter = createStarterState();
-    const placed = findFirstValidPlacement('rack', starter.units, starter.room, 'rack-3', 'Rack 3');
+    const placed = findFirstValidPlacement('rack', starter.units, starter.room, 'rack-3', 'Euro Rack 3');
     expect(placed).not.toBeNull();
     expect(placed?.rotationDeg).toBe(0);
+    expect(placed?.slotsPerLevel).toBe(3);
+    expect(placed?.hasGroundLevel).toBe(true);
     expect(canPlaceUnit(placed!, starter.units, starter.room)).toEqual({ ok: true });
 
-    // Narrow room (1m x 2.5m): rack (2m x 0.8m) only fits rotated 90 degrees
+    // Narrow room (1.4m x 3.0m): Euro rack (2.8m x 1.2m) only fits rotated 90 degrees
     const narrowRoom: StorageRoom = {
       id: 'narrow',
       name: 'Narrow',
-      widthMeters: 1,
-      depthMeters: 2.5,
-      heightMeters: 3,
-      gridStepMeters: 0.5,
+      widthMeters: 1.4,
+      depthMeters: 3.0,
+      heightMeters: 4.5,
+      gridStepMeters: 0.2,
     };
     const rotatedPlaced = findFirstValidPlacement('rack', [], narrowRoom, 'rack-n', 'Rack N');
     expect(rotatedPlaced).not.toBeNull();
     expect(rotatedPlaced?.rotationDeg).toBe(90);
 
-    // Tiny room (0.5m x 0.5m): even smallest bin (0.8m x 0.8m) cannot fit
+    // Tiny room (0.5m x 0.5m): even smallest bin (0.8m x 0.6m) cannot fit
     const tinyRoom: StorageRoom = {
       id: 'tiny',
       name: 'Tiny',
       widthMeters: 0.5,
       depthMeters: 0.5,
       heightMeters: 3,
-      gridStepMeters: 0.5,
+      gridStepMeters: 0.2,
     };
     expect(findFirstValidPlacement('bin', [], tinyRoom, 'bin-1', 'Bin 1')).toBeNull();
   });
 
-  it('creates validated order-out records and computes unique highlighted shelf slots', () => {
+  it('creates validated order-out records and computes unique highlighted shelf and pallet slots', () => {
     const inventory: InventoryItem[] = [
       {
         id: 'item-1',
@@ -423,6 +559,7 @@ describe('extended storage presets, placement helpers, and order-out helpers', (
         quantity: 3,
         unitId: 'rack-a1',
         shelfLevel: 1,
+        palletSlot: 1,
         checkedInAtIso: '2026-12-14T10:00:00Z',
       },
       {
@@ -432,12 +569,23 @@ describe('extended storage presets, placement helpers, and order-out helpers', (
         quantity: 2,
         unitId: 'rack-a1',
         shelfLevel: 1,
+        palletSlot: 1,
         checkedInAtIso: '2026-12-14T10:00:00Z',
       },
       {
         id: 'item-3',
         sku: 'TOOL-DRILL',
         name: 'Cordless Drill Kit',
+        quantity: 2,
+        unitId: 'rack-a1',
+        shelfLevel: 1,
+        palletSlot: 3,
+        checkedInAtIso: '2026-12-14T10:00:00Z',
+      },
+      {
+        id: 'item-4',
+        sku: 'LEGACY-BOX',
+        name: 'Legacy Box',
         quantity: 2,
         unitId: 'rack-b1',
         shelfLevel: 2,
@@ -452,6 +600,7 @@ describe('extended storage presets, placement helpers, and order-out helpers', (
         { itemId: 'item-1', quantityRequested: 2 },
         { itemId: 'item-2', quantityRequested: 1 },
         { itemId: 'item-3', quantityRequested: 1 },
+        { itemId: 'item-4', quantityRequested: 1 },
       ],
       inventory,
       createdAtIso: '2026-12-14T12:00:00Z',
@@ -465,14 +614,16 @@ describe('extended storage presets, placement helpers, and order-out helpers', (
         { itemId: 'item-1', quantityRequested: 2, quantityPicked: 0 },
         { itemId: 'item-2', quantityRequested: 1, quantityPicked: 0 },
         { itemId: 'item-3', quantityRequested: 1, quantityPicked: 0 },
+        { itemId: 'item-4', quantityRequested: 1, quantityPicked: 0 },
       ],
       createdAtIso: '2026-12-14T12:00:00Z',
     });
 
     expect(getHighlightedSlotsForOrder(undefined, inventory)).toEqual([]);
     expect(getHighlightedSlotsForOrder(order, inventory)).toEqual([
-      { unitId: 'rack-a1', shelfLevel: 1 },
-      { unitId: 'rack-b1', shelfLevel: 2 },
+      { unitId: 'rack-a1', shelfLevel: 1, palletSlot: 1 },
+      { unitId: 'rack-a1', shelfLevel: 1, palletSlot: 3 },
+      { unitId: 'rack-b1', shelfLevel: 2, palletSlot: 1 },
     ]);
 
     expect(() =>
@@ -543,10 +694,10 @@ describe('extended storage presets, placement helpers, and order-out helpers', (
       room: {
         id: 'room-2',
         name: 'Overflow Bay',
-        widthMeters: 6,
-        depthMeters: 4,
-        heightMeters: 3,
-        gridStepMeters: 0.5,
+        widthMeters: 10,
+        depthMeters: 8,
+        heightMeters: 4.5,
+        gridStepMeters: 0.2,
       },
       units: [],
       inventory: [],

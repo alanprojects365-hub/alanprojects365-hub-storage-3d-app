@@ -16,6 +16,7 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { StorageCanvas } from '@/components/scene/StorageCanvas';
 import { BottomTabInset, Spacing } from '@/constants/theme';
 import {
+  formatSlotAddress,
   getHighlightedSlotsForOrder,
   UNIT_PRESETS,
   type StorageUnitKind,
@@ -27,13 +28,45 @@ type RoomDimKey = 'widthMeters' | 'depthMeters' | 'heightMeters';
 const UNIT_KIND_BUTTONS: {
   kind: StorageUnitKind;
   label: string;
+  subtitle: string;
   testID: string;
   accent: string;
 }[] = [
-  { kind: 'rack', label: '+ Rack', testID: 'add-rack-btn', accent: UNIT_PRESETS.rack.color },
-  { kind: 'shelf', label: '+ Shelf', testID: 'add-shelf-btn', accent: UNIT_PRESETS.shelf.color },
-  { kind: 'pallet', label: '+ Pallet', testID: 'add-pallet-btn', accent: UNIT_PRESETS.pallet.color },
-  { kind: 'bin', label: '+ Bin', testID: 'add-bin-btn', accent: UNIT_PRESETS.bin.color },
+  {
+    kind: 'rack',
+    label: '+ Euro Rack',
+    subtitle: '2.8×1.2m · 3×3',
+    testID: 'add-rack-btn',
+    accent: UNIT_PRESETS.rack.color,
+  },
+  {
+    kind: 'floor-bay',
+    label: '+ Floor 3-Bay',
+    subtitle: '2.8×1.2m · Ground',
+    testID: 'add-floor-bay-btn',
+    accent: UNIT_PRESETS['floor-bay'].color,
+  },
+  {
+    kind: 'pallet',
+    label: '+ Euro Pallet',
+    subtitle: '0.8×1.2m · Ground',
+    testID: 'add-pallet-btn',
+    accent: UNIT_PRESETS.pallet.color,
+  },
+  {
+    kind: 'shelf',
+    label: '+ Euro Shelf',
+    subtitle: '1.6×0.8m',
+    testID: 'add-shelf-btn',
+    accent: UNIT_PRESETS.shelf.color,
+  },
+  {
+    kind: 'bin',
+    label: '+ Euro Bin',
+    subtitle: '0.8×0.6m',
+    testID: 'add-bin-btn',
+    accent: UNIT_PRESETS.bin.color,
+  },
 ];
 
 const ROOM_DIMENSIONS: { key: RoomDimKey; label: string }[] = [
@@ -251,7 +284,7 @@ export default function StorageBuilderScreen() {
         name: item?.name ?? line.itemId,
         quantity: line.quantityRequested,
         location: item
-          ? `${unit?.label ?? item.unitId} · Shelf ${item.shelfLevel}`
+          ? formatSlotAddress(unit, item.shelfLevel, item.palletSlot ?? 1)
           : 'Unknown location',
       };
     });
@@ -297,7 +330,8 @@ export default function StorageBuilderScreen() {
           <View style={styles.headerBlock}>
             <Text style={[styles.screenTitle, { color: palette.text }]}>{room.name}</Text>
             <Text style={[styles.screenSubtitle, { color: palette.textMuted }]}>
-              {room.widthMeters}m × {room.depthMeters}m × {room.heightMeters}m · Grid {step}m
+              {room.widthMeters}m × {room.depthMeters}m × {room.heightMeters}m · Euro Grid {step}m
+              {' '}(EPAL 0.8×1.2m)
             </Text>
           </View>
 
@@ -625,7 +659,12 @@ export default function StorageBuilderScreen() {
                     pressed && styles.pressed,
                   ]}>
                   <View style={[styles.kindDot, { backgroundColor: btn.accent }]} />
-                  <Text style={[styles.addUnitText, { color: palette.text }]}>{btn.label}</Text>
+                  <View style={styles.addUnitTextGroup}>
+                    <Text style={[styles.addUnitText, { color: palette.text }]}>{btn.label}</Text>
+                    <Text style={[styles.addUnitSubtext, { color: palette.textMuted }]}>
+                      {btn.subtitle}
+                    </Text>
+                  </View>
                 </Pressable>
               ))}
             </View>
@@ -702,6 +741,29 @@ export default function StorageBuilderScreen() {
                     <Text style={[styles.metaLabel, { color: palette.textMuted }]}>Shelves</Text>
                     <Text style={[styles.metaValue, { color: palette.text }]}>
                       {selectedUnit.shelfLevels}
+                    </Text>
+                  </View>
+                  <View
+                    style={[
+                      styles.metaPill,
+                      { backgroundColor: palette.subtleBg, borderColor: palette.border },
+                    ]}>
+                    <Text style={[styles.metaLabel, { color: palette.textMuted }]}>Footprint</Text>
+                    <Text style={[styles.metaValue, { color: palette.text }]}>
+                      {selectedUnit.dimensions.x}×{selectedUnit.dimensions.z}m
+                    </Text>
+                  </View>
+                  <View
+                    style={[
+                      styles.metaPill,
+                      { backgroundColor: palette.subtleBg, borderColor: palette.border },
+                    ]}>
+                    <Text style={[styles.metaLabel, { color: palette.textMuted }]}>
+                      Euro Capacity
+                    </Text>
+                    <Text style={[styles.metaValue, { color: palette.text }]}>
+                      {selectedUnit.shelfLevels}×{selectedUnit.slotsPerLevel} (
+                      {selectedUnit.shelfLevels * selectedUnit.slotsPerLevel} places)
                     </Text>
                   </View>
                 </View>
@@ -834,7 +896,8 @@ export default function StorageBuilderScreen() {
                             {item.name}
                           </Text>
                           <Text style={[styles.storedItemMeta, { color: palette.textMuted }]}>
-                            {item.sku} · Shelf {item.shelfLevel}
+                            {item.sku} ·{' '}
+                            {formatSlotAddress(selectedUnit, item.shelfLevel, item.palletSlot ?? 1)}
                           </Text>
                         </View>
                         <Text style={[styles.storedItemQty, { color: palette.text }]}>
@@ -1164,9 +1227,17 @@ const styles = StyleSheet.create({
     height: 10,
     borderRadius: 5,
   },
+  addUnitTextGroup: {
+    flex: 1,
+    gap: 1,
+  },
   addUnitText: {
-    fontSize: 14,
+    fontSize: 13,
     fontWeight: '600',
+  },
+  addUnitSubtext: {
+    fontSize: 11,
+    fontWeight: '500',
   },
   selectedTitleGroup: {
     flexDirection: 'row',
@@ -1187,10 +1258,12 @@ const styles = StyleSheet.create({
   },
   metaRow: {
     flexDirection: 'row',
+    flexWrap: 'wrap',
     gap: 8,
   },
   metaPill: {
-    flex: 1,
+    minWidth: '30%',
+    flexGrow: 1,
     borderWidth: 1,
     borderRadius: 10,
     paddingHorizontal: 8,

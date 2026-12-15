@@ -16,11 +16,12 @@ describe('useStorageStore', () => {
 
   it('initializes with starter room, racks, inventory, and empty orders', () => {
     const state = useStorageStore.getState();
-    expect(state.room.widthMeters).toBe(6);
-    expect(state.room.depthMeters).toBe(4);
-    expect(state.room.heightMeters).toBe(3);
-    expect(state.units).toHaveLength(2);
-    expect(state.inventory).toHaveLength(2);
+    expect(state.room.widthMeters).toBe(10);
+    expect(state.room.depthMeters).toBe(8);
+    expect(state.room.heightMeters).toBe(4.5);
+    expect(state.room.gridStepMeters).toBe(0.2);
+    expect(state.units).toHaveLength(4);
+    expect(state.inventory).toHaveLength(3);
     expect(state.orders).toEqual([]);
     expect(state.selectedUnitId).toBeNull();
     expect(state.activePickOrderId).toBeNull();
@@ -29,13 +30,13 @@ describe('useStorageStore', () => {
 
   it('updates room dimensions, clamps minimum 2m, and blocks shrinking past existing units', () => {
     const store = useStorageStore.getState();
-    expect(store.updateRoomDimensions({ name: 'Warehouse A', widthMeters: 8 })).toBe(true);
+    expect(store.updateRoomDimensions({ name: 'Warehouse A', widthMeters: 12 })).toBe(true);
     expect(useStorageStore.getState().room.name).toBe('Warehouse A');
-    expect(useStorageStore.getState().room.widthMeters).toBe(8);
+    expect(useStorageStore.getState().room.widthMeters).toBe(12);
 
-    // Existing Rack A1 & B1 span x in [-2.5, 2.5], so shrinking width to 4 fails
-    expect(store.updateRoomDimensions({ widthMeters: 4 })).toBe(false);
-    expect(useStorageStore.getState().room.widthMeters).toBe(8);
+    // Existing Rack A1 & B1 span x in [-3.4, 3.4], so shrinking width to 6 fails
+    expect(store.updateRoomDimensions({ widthMeters: 6 })).toBe(false);
+    expect(useStorageStore.getState().room.widthMeters).toBe(12);
     expect(useStorageStore.getState().lastError).toMatch(/rack/i);
 
     useStorageStore.getState().clearError();
@@ -60,13 +61,15 @@ describe('useStorageStore', () => {
   it('adds units with unique labels, selects them, and sets lastError when room is full', () => {
     const added = useStorageStore.getState().addUnit('rack');
     expect(added).not.toBeNull();
-    expect(added?.label).toBe('Rack 3');
+    expect(added?.label).toBe('Euro Rack 3');
+    expect(added?.slotsPerLevel).toBe(3);
+    expect(added?.hasGroundLevel).toBe(true);
     expect(useStorageStore.getState().selectedUnitId).toBe(added?.id);
-    expect(useStorageStore.getState().units).toHaveLength(3);
+    expect(useStorageStore.getState().units).toHaveLength(5);
 
-    // Shrink into an empty 2m x 2m room where a 2m x 0.8m rack fills width and test saturation
+    // Shrink into an empty 2.8m x 2.4m room where a 2.8m x 1.2m Euro rack fills width and test saturation
     useStorageStore.getState().clearRoom();
-    useStorageStore.getState().updateRoomDimensions({ widthMeters: 2, depthMeters: 2, heightMeters: 3 });
+    useStorageStore.getState().updateRoomDimensions({ widthMeters: 2.8, depthMeters: 2.4, heightMeters: 4 });
 
     const first = useStorageStore.getState().addUnit('rack');
     const second = useStorageStore.getState().addUnit('rack');
@@ -79,13 +82,13 @@ describe('useStorageStore', () => {
   });
 
   it('moves and rotates the selected unit while enforcing bounds and collisions', () => {
-    expect(useStorageStore.getState().moveSelectedUnit(0.5, 0)).toBe(false);
+    expect(useStorageStore.getState().moveSelectedUnit(0.2, 0)).toBe(false);
     expect(useStorageStore.getState().lastError).toMatch(/no storage unit selected/i);
 
     useStorageStore.getState().selectUnit('rack-a1');
-    expect(useStorageStore.getState().moveSelectedUnit(0, 1)).toBe(true);
+    expect(useStorageStore.getState().moveSelectedUnit(0, 1.0)).toBe(true);
     const moved = useStorageStore.getState().units.find((u) => u.id === 'rack-a1');
-    expect(moved?.position).toEqual({ x: -1.5, y: 0, z: 0 });
+    expect(moved?.position).toEqual({ x: -2.0, y: 0, z: -1.6 });
     expect(useStorageStore.getState().lastError).toBeNull();
 
     // Moving far left out of bounds fails
@@ -97,10 +100,10 @@ describe('useStorageStore', () => {
     const rotated = useStorageStore.getState().units.find((u) => u.id === 'rack-a1');
     expect(rotated?.rotationDeg).toBe(90);
 
-    // Moving into Rack B1 triggers collision error
+    // Moving Rack B1 into rotated Rack A1 triggers collision error
     useStorageStore.getState().selectUnit('rack-b1');
-    expect(useStorageStore.getState().moveSelectedUnit(0, 1)).toBe(true);
-    expect(useStorageStore.getState().moveSelectedUnit(-2, 0)).toBe(false);
+    expect(useStorageStore.getState().moveSelectedUnit(0, 1.0)).toBe(true);
+    expect(useStorageStore.getState().moveSelectedUnit(-3.2, 0)).toBe(false);
     expect(useStorageStore.getState().lastError).toMatch(/collides/i);
   });
 
@@ -117,7 +120,7 @@ describe('useStorageStore', () => {
     expect(useStorageStore.getState().units.find((u) => u.id === shelf!.id)).toBeUndefined();
   });
 
-  it('validates check-ins against unit existence, shelf bounds, and quantity', () => {
+  it('validates check-ins against unit existence, shelf bounds, pallet slot bounds, and quantity', () => {
     expect(
       useStorageStore.getState().checkIn({
         sku: 'NEW-SKU',
@@ -140,10 +143,35 @@ describe('useStorageStore', () => {
     ).toBe(false);
     expect(useStorageStore.getState().lastError).toMatch(/shelf level/i);
 
+    // Out-of-range palletSlot rejected for multi-slot rack and single-slot pallet
+    expect(
+      useStorageStore.getState().checkIn({
+        sku: 'NEW-SKU',
+        name: 'New Item',
+        quantity: 2,
+        unitId: 'rack-a1',
+        shelfLevel: 1,
+        palletSlot: 4,
+      })
+    ).toBe(false);
+    expect(useStorageStore.getState().lastError).toMatch(/pallet slot/i);
+
+    expect(
+      useStorageStore.getState().checkIn({
+        sku: 'NEW-SKU',
+        name: 'New Item',
+        quantity: 2,
+        unitId: 'pallet-p1',
+        shelfLevel: 1,
+        palletSlot: 2,
+      })
+    ).toBe(false);
+    expect(useStorageStore.getState().lastError).toMatch(/pallet slot/i);
+
     expect(
       useStorageStore.getState().checkIn({
         sku: 'BOX-WINTER',
-        name: 'Winter Gear Tote',
+        name: 'Winter Gear Pallets',
         quantity: 0,
         unitId: 'rack-a1',
         shelfLevel: 1,
@@ -151,18 +179,37 @@ describe('useStorageStore', () => {
     ).toBe(false);
     expect(useStorageStore.getState().lastError).toMatch(/greater than zero/i);
 
-    // Merging into existing slot
+    // Merging into existing slot (omitted palletSlot defaults to 1)
     expect(
       useStorageStore.getState().checkIn({
         sku: 'BOX-WINTER',
-        name: 'Winter Gear Tote',
+        name: 'Winter Gear Pallets',
         quantity: 2,
         unitId: 'rack-a1',
         shelfLevel: 1,
       })
     ).toBe(true);
-    const winter = useStorageStore.getState().inventory.find((i) => i.sku === 'BOX-WINTER');
-    expect(winter?.quantity).toBe(5);
+    const winterSlot1 = useStorageStore
+      .getState()
+      .inventory.find((i) => i.sku === 'BOX-WINTER' && i.palletSlot === 1);
+    expect(winterSlot1?.quantity).toBe(5);
+
+    // Checking in same SKU on palletSlot 2 creates a distinct inventory entry
+    expect(
+      useStorageStore.getState().checkIn({
+        sku: 'BOX-WINTER',
+        name: 'Winter Gear Pallets',
+        quantity: 4,
+        unitId: 'rack-a1',
+        shelfLevel: 1,
+        palletSlot: 2,
+      })
+    ).toBe(true);
+    const winterSlot2 = useStorageStore
+      .getState()
+      .inventory.find((i) => i.sku === 'BOX-WINTER' && i.palletSlot === 2);
+    expect(winterSlot2?.quantity).toBe(4);
+    expect(winterSlot2?.palletSlot).toBe(2);
   });
 
   it('creates orders with auto references, tracks active pick order, and completes orders atomically', () => {
@@ -192,28 +239,28 @@ describe('useStorageStore', () => {
       useStorageStore.getState().inventory
     );
     expect(highlighted).toEqual([
-      { unitId: 'rack-a1', shelfLevel: 1 },
-      { unitId: 'rack-b1', shelfLevel: 2 },
+      { unitId: 'rack-a1', shelfLevel: 1, palletSlot: 1 },
+      { unitId: 'rack-a1', shelfLevel: 2, palletSlot: 2 },
     ]);
 
     expect(useStorageStore.getState().completeOrder(order1!.id)).toBe(true);
     const after = useStorageStore.getState();
     expect(after.activePickOrderId).toBeNull();
     expect(after.orders[0].status).toBe('completed');
-    // BOX-WINTER (qty 3 - 3 = 0) removed, TOOL-DRILL (qty 2 - 1 = 1) remains
-    expect(after.inventory).toHaveLength(1);
-    expect(after.inventory[0].sku).toBe('TOOL-DRILL');
-    expect(after.inventory[0].quantity).toBe(1);
+    // BOX-WINTER (qty 3 - 3 = 0) removed; TOOL-DRILL (qty 2 - 1 = 1) & EUR-STAGE-01 (qty 4) remain
+    expect(after.inventory).toHaveLength(2);
+    expect(after.inventory.find((i) => i.sku === 'TOOL-DRILL')?.quantity).toBe(1);
+    expect(after.inventory.find((i) => i.sku === 'EUR-STAGE-01')?.quantity).toBe(4);
   });
 
   it('clears room while preserving room dimensions and resets demo data cleanly', () => {
-    useStorageStore.getState().updateRoomDimensions({ widthMeters: 10, depthMeters: 8 });
+    useStorageStore.getState().updateRoomDimensions({ widthMeters: 12, depthMeters: 10 });
     useStorageStore.getState().selectUnit('rack-a1');
     useStorageStore.getState().clearRoom();
 
     let state = useStorageStore.getState();
-    expect(state.room.widthMeters).toBe(10);
-    expect(state.room.depthMeters).toBe(8);
+    expect(state.room.widthMeters).toBe(12);
+    expect(state.room.depthMeters).toBe(10);
     expect(state.units).toEqual([]);
     expect(state.inventory).toEqual([]);
     expect(state.orders).toEqual([]);
@@ -222,9 +269,9 @@ describe('useStorageStore', () => {
 
     state.resetDemoData();
     state = useStorageStore.getState();
-    expect(state.room.widthMeters).toBe(6);
-    expect(state.units).toHaveLength(2);
-    expect(state.inventory).toHaveLength(2);
+    expect(state.room.widthMeters).toBe(10);
+    expect(state.units).toHaveLength(4);
+    expect(state.inventory).toHaveLength(3);
     expect(state.rooms).toHaveLength(1);
     expect(state.activeRoomId).toBe('room-main');
   });
@@ -273,8 +320,8 @@ describe('useStorageStore', () => {
     expect(useStorageStore.getState().switchRoom('room-main')).toBe(true);
     state = useStorageStore.getState();
     expect(state.activeRoomId).toBe('room-main');
-    expect(state.units).toHaveLength(2);
-    expect(state.inventory).toHaveLength(2);
+    expect(state.units).toHaveLength(4);
+    expect(state.inventory).toHaveLength(3);
     expect(state.selectedUnitId).toBeNull();
 
     // Switching to unknown room fails
@@ -299,7 +346,7 @@ describe('useStorageStore', () => {
     expect(state.rooms).toHaveLength(1);
     expect(state.activeRoomId).toBe('room-main');
     expect(state.room.name).toBe('Primary Warehouse');
-    expect(state.units).toHaveLength(2);
+    expect(state.units).toHaveLength(4);
 
     // Deleting the last remaining room is blocked
     expect(useStorageStore.getState().deleteRoom('room-main')).toBe(false);
@@ -310,10 +357,10 @@ describe('useStorageStore', () => {
     expect(useStorageStore.getState().moveUnitToPosition('missing-unit', 0, 0)).toBe(false);
     expect(useStorageStore.getState().lastError).toMatch(/not found/i);
 
-    // Move rack-a1 from (-1.5, -1) to snapped (0, 1)
-    expect(useStorageStore.getState().moveUnitToPosition('rack-a1', 0.12, 0.88)).toBe(true);
+    // Move rack-a1 from (-2.0, -2.6) to snapped (0.2, -0.2)
+    expect(useStorageStore.getState().moveUnitToPosition('rack-a1', 0.12, -0.18)).toBe(true);
     const moved = useStorageStore.getState().units.find((u) => u.id === 'rack-a1');
-    expect(moved?.position).toEqual({ x: 0, y: 0, z: 1 });
+    expect(moved?.position).toEqual({ x: 0.2, y: 0, z: -0.2 });
     expect(useStorageStore.getState().lastError).toBeNull();
 
     // Synced inside rooms array as well
@@ -321,17 +368,17 @@ describe('useStorageStore', () => {
       .getState()
       .rooms.find((r) => r.room.id === useStorageStore.getState().activeRoomId);
     expect(activeInRooms?.units.find((u) => u.id === 'rack-a1')?.position).toEqual({
-      x: 0,
+      x: 0.2,
       y: 0,
-      z: 1,
+      z: -0.2,
     });
 
-    // Collision with rack-b1 at (1.5, -1)
-    expect(useStorageStore.getState().moveUnitToPosition('rack-a1', 1.4, -0.9)).toBe(false);
+    // Collision with rack-b1 at (2.0, -2.6)
+    expect(useStorageStore.getState().moveUnitToPosition('rack-a1', 1.4, -2.5)).toBe(false);
     expect(useStorageStore.getState().lastError).toMatch(/collides/i);
 
-    // Out of bounds
-    expect(useStorageStore.getState().moveUnitToPosition('rack-a1', 2.8, 0)).toBe(false);
+    // Out of bounds (x=4.0 -> spans [2.6, 5.4] outside [-5, 5])
+    expect(useStorageStore.getState().moveUnitToPosition('rack-a1', 4.0, 0)).toBe(false);
     expect(useStorageStore.getState().lastError).toMatch(/outside room bounds/i);
   });
 
@@ -353,7 +400,7 @@ describe('useStorageStore', () => {
     expect(useStorageStore.getState().units[0].id).toBe(shelf!.id);
   });
 
-  it('migrates v0/v1 persisted state cleanly into v2 multi-room format', () => {
+  it('migrates v0/v1 and v2 persisted state cleanly into v3 Euro-pallet format', () => {
     const migrate = useStorageStore.persist.getOptions().migrate;
     expect(migrate).toBeDefined();
 
@@ -366,23 +413,115 @@ describe('useStorageStore', () => {
         heightMeters: 3,
         gridStepMeters: 0.5,
       },
-      units: [],
-      inventory: [],
+      units: [
+        {
+          id: 'rack-old',
+          label: 'Rack Old',
+          kind: 'rack',
+          position: { x: 0, y: 0, z: 0 },
+          dimensions: { x: 2, y: 2.2, z: 0.8 },
+          rotationDeg: 0,
+          shelfLevels: 4,
+        },
+      ],
+      inventory: [
+        {
+          id: 'item-old',
+          sku: 'OLD-1',
+          name: 'Legacy Box',
+          quantity: 2,
+          unitId: 'rack-old',
+          shelfLevel: 1,
+          checkedInAtIso: '2026-12-14T10:00:00Z',
+        },
+      ],
       orders: [],
     };
 
-    const migrated = migrate!(legacyV1, 1) as {
-      rooms: { room: { id: string; name: string } }[];
+    const migratedV1 = migrate!(legacyV1, 1) as {
+      rooms: {
+        room: { id: string; name: string };
+        units: { slotsPerLevel: number; hasGroundLevel?: boolean }[];
+        inventory: { palletSlot?: number }[];
+      }[];
       activeRoomId: string;
       room: { id: string; name: string };
-      units: unknown[];
-      inventory: unknown[];
+      units: { slotsPerLevel: number; hasGroundLevel?: boolean }[];
+      inventory: { palletSlot?: number }[];
       orders: unknown[];
     };
 
-    expect(migrated.activeRoomId).toBe('room-legacy');
-    expect(migrated.room.name).toBe('Legacy Garage');
-    expect(migrated.rooms).toHaveLength(1);
-    expect(migrated.rooms[0].room.id).toBe('room-legacy');
+    expect(migratedV1.activeRoomId).toBe('room-legacy');
+    expect(migratedV1.room.name).toBe('Legacy Garage');
+    expect(migratedV1.rooms).toHaveLength(1);
+    expect(migratedV1.rooms[0].room.id).toBe('room-legacy');
+    expect(migratedV1.units[0].slotsPerLevel).toBe(3);
+    expect(migratedV1.units[0].hasGroundLevel).toBe(true);
+    expect(migratedV1.inventory[0].palletSlot).toBe(1);
+
+    const legacyV2 = {
+      activeRoomId: 'room-v2',
+      rooms: [
+        {
+          room: {
+            id: 'room-v2',
+            name: 'V2 Warehouse',
+            widthMeters: 8,
+            depthMeters: 6,
+            heightMeters: 3.5,
+            gridStepMeters: 0.5,
+          },
+          units: [
+            {
+              id: 'shelf-v2',
+              label: 'Shelf 1',
+              kind: 'shelf',
+              position: { x: 0, y: 0, z: 0 },
+              dimensions: { x: 1.4, y: 1.8, z: 0.6 },
+              rotationDeg: 0,
+              shelfLevels: 3,
+            },
+            {
+              id: 'pallet-v2',
+              label: 'Pallet 1',
+              kind: 'pallet',
+              position: { x: 2, y: 0, z: 0 },
+              dimensions: { x: 1.2, y: 0.4, z: 1.0 },
+              rotationDeg: 0,
+              shelfLevels: 1,
+            },
+          ],
+          inventory: [
+            {
+              id: 'item-v2-a',
+              sku: 'SKU-A',
+              name: 'Item A',
+              quantity: 5,
+              unitId: 'shelf-v2',
+              shelfLevel: 1,
+              checkedInAtIso: '2026-12-14T10:00:00Z',
+            },
+            {
+              id: 'item-v2-b',
+              sku: 'SKU-B',
+              name: 'Item B',
+              quantity: 1,
+              unitId: 'pallet-v2',
+              shelfLevel: 1,
+              palletSlot: 1,
+              checkedInAtIso: '2026-12-14T10:00:00Z',
+            },
+          ],
+          orders: [],
+        },
+      ],
+    };
+
+    const migratedV2 = migrate!(legacyV2, 2) as typeof migratedV1;
+    expect(migratedV2.activeRoomId).toBe('room-v2');
+    expect(migratedV2.units[0]).toMatchObject({ slotsPerLevel: 2, hasGroundLevel: false });
+    expect(migratedV2.units[1]).toMatchObject({ slotsPerLevel: 1, hasGroundLevel: true });
+    expect(migratedV2.inventory[0].palletSlot).toBe(1);
+    expect(migratedV2.inventory[1].palletSlot).toBe(1);
   });
 });

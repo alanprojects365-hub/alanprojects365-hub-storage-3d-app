@@ -1,10 +1,18 @@
+export const EURO_PALLET_WIDTH = 0.8;   // 80 cm (aisle-facing front width)
+export const EURO_PALLET_DEPTH = 1.2;   // 120 cm (bay depth)
+export const EURO_PALLET_HEIGHT = 0.144; // 14.4 cm empty EPAL 1 pallet height
+export const EURO_RACK_BAY_WIDTH = 2.8;  // 3 parallel 0.80m pallets + clearances + uprights
+export const EURO_GRID_STEP = 0.2;       // 20 cm Euro-module grid divides 0.8, 1.2, 2.8, and their halves cleanly
+export const EURO_RACK_SLOT_OFFSETS_X = [-0.88, 0, 0.88] as const; // centers of 3 parallel 0.80m pallets inside a 2.80m bay
+export const EURO_RACK_BEAM_HEIGHTS = [0, 1.3, 2.55] as const; // Level 1 = Ground floor (0m), Level 2 = 1.30m, Level 3 = 2.55m
+
 export type Vec3 = {
   x: number;
   y: number;
   z: number;
 };
 
-export type StorageUnitKind = 'rack' | 'shelf' | 'pallet' | 'bin';
+export type StorageUnitKind = 'rack' | 'floor-bay' | 'pallet' | 'shelf' | 'bin';
 
 export type StorageRoom = {
   id: string;
@@ -26,6 +34,8 @@ export type StorageUnit = {
   /** Rotation around the Y axis in 90-degree increments (0, 90, 180, 270). */
   rotationDeg: 0 | 90 | 180 | 270;
   shelfLevels: number;
+  slotsPerLevel: number;
+  hasGroundLevel?: boolean;
 };
 
 export type InventoryItem = {
@@ -35,6 +45,7 @@ export type InventoryItem = {
   quantity: number;
   unitId: string;
   shelfLevel: number;
+  palletSlot?: number;
   checkedInAtIso: string;
 };
 
@@ -57,6 +68,7 @@ export type StorageOrder = {
 export type HighlightedSlot = {
   unitId: string;
   shelfLevel: number;
+  palletSlot: number;
 };
 
 export type RoomWorkspace = {
@@ -77,22 +89,75 @@ export type PlaceAtResult =
 
 export const UNIT_PRESETS: Record<
   StorageUnitKind,
-  { labelPrefix: string; dimensions: Vec3; shelfLevels: number; color: string }
+  {
+    labelPrefix: string;
+    dimensions: Vec3;
+    shelfLevels: number;
+    slotsPerLevel: number;
+    hasGroundLevel: boolean;
+    color: string;
+  }
 > = {
-  rack: { labelPrefix: 'Rack', dimensions: { x: 2, y: 2.2, z: 0.8 }, shelfLevels: 4, color: '#3B82F6' },
-  shelf: { labelPrefix: 'Shelf', dimensions: { x: 1.4, y: 1.8, z: 0.6 }, shelfLevels: 3, color: '#10B981' },
-  pallet: { labelPrefix: 'Pallet', dimensions: { x: 1.2, y: 0.4, z: 1.0 }, shelfLevels: 1, color: '#D97706' },
-  bin: { labelPrefix: 'Bin', dimensions: { x: 0.8, y: 0.7, z: 0.8 }, shelfLevels: 1, color: '#8B5CF6' },
+  rack: {
+    labelPrefix: 'Euro Rack',
+    dimensions: { x: 2.8, y: 3.8, z: 1.2 },
+    shelfLevels: 3,
+    slotsPerLevel: 3,
+    hasGroundLevel: true,
+    color: '#2563EB',
+  },
+  'floor-bay': {
+    labelPrefix: 'Floor Lane',
+    dimensions: { x: 2.8, y: 1.2, z: 1.2 },
+    shelfLevels: 1,
+    slotsPerLevel: 3,
+    hasGroundLevel: true,
+    color: '#EAB308',
+  },
+  pallet: {
+    labelPrefix: 'Euro Pallet',
+    dimensions: { x: 0.8, y: 1.2, z: 1.2 },
+    shelfLevels: 1,
+    slotsPerLevel: 1,
+    hasGroundLevel: true,
+    color: '#D97706',
+  },
+  shelf: {
+    labelPrefix: 'Euro Shelf',
+    dimensions: { x: 1.6, y: 2.0, z: 0.8 },
+    shelfLevels: 3,
+    slotsPerLevel: 2,
+    hasGroundLevel: false,
+    color: '#10B981',
+  },
+  bin: {
+    labelPrefix: 'Euro Bin',
+    dimensions: { x: 0.8, y: 0.7, z: 0.6 },
+    shelfLevels: 1,
+    slotsPerLevel: 1,
+    hasGroundLevel: true,
+    color: '#8B5CF6',
+  },
 };
+
+export function formatSlotAddress(
+  unit: Pick<StorageUnit, 'label' | 'slotsPerLevel' | 'hasGroundLevel'> | undefined,
+  shelfLevel: number,
+  palletSlot = 1
+): string {
+  const levelLabel = unit?.hasGroundLevel && shelfLevel === 1 ? 'Ground' : `Level ${shelfLevel}`;
+  const slotSuffix = (unit?.slotsPerLevel ?? 1) > 1 ? ` · Slot ${palletSlot}` : '';
+  return unit?.label ? `${unit.label} · ${levelLabel}${slotSuffix}` : `${levelLabel}${slotSuffix}`;
+}
 
 export function createDefaultRoom(): StorageRoom {
   return {
     id: 'room-main',
-    name: 'Main Storage Room',
-    widthMeters: 6,
-    depthMeters: 4,
-    heightMeters: 3,
-    gridStepMeters: 0.5,
+    name: 'Main Euro Warehouse',
+    widthMeters: 10,
+    depthMeters: 8,
+    heightMeters: 4.5,
+    gridStepMeters: EURO_GRID_STEP,
   };
 }
 
@@ -108,10 +173,10 @@ export function createRoomWorkspace(params: {
     room: {
       id: params.id,
       name: params.name,
-      widthMeters: params.widthMeters ?? 6,
-      depthMeters: params.depthMeters ?? 4,
-      heightMeters: params.heightMeters ?? 3,
-      gridStepMeters: params.gridStepMeters ?? 0.5,
+      widthMeters: params.widthMeters ?? 10,
+      depthMeters: params.depthMeters ?? 8,
+      heightMeters: params.heightMeters ?? 4.5,
+      gridStepMeters: params.gridStepMeters ?? EURO_GRID_STEP,
     },
     units: [],
     inventory: [],
@@ -122,25 +187,53 @@ export function createRoomWorkspace(params: {
 export function createStarterState(): RoomWorkspace {
   const room = createDefaultRoom();
   const rackPreset = UNIT_PRESETS.rack;
+  const floorBayPreset = UNIT_PRESETS['floor-bay'];
+  const palletPreset = UNIT_PRESETS.pallet;
 
   const units: StorageUnit[] = [
     {
       id: 'rack-a1',
-      label: 'Rack A1',
+      label: 'Euro Rack A1',
       kind: 'rack',
-      position: { x: -1.5, y: 0, z: -1 },
+      position: { x: -2.0, y: 0, z: -2.6 },
       dimensions: { ...rackPreset.dimensions },
       rotationDeg: 0,
       shelfLevels: rackPreset.shelfLevels,
+      slotsPerLevel: rackPreset.slotsPerLevel,
+      hasGroundLevel: rackPreset.hasGroundLevel,
     },
     {
       id: 'rack-b1',
-      label: 'Rack B1',
+      label: 'Euro Rack B1',
       kind: 'rack',
-      position: { x: 1.5, y: 0, z: -1 },
+      position: { x: 2.0, y: 0, z: -2.6 },
       dimensions: { ...rackPreset.dimensions },
       rotationDeg: 0,
       shelfLevels: rackPreset.shelfLevels,
+      slotsPerLevel: rackPreset.slotsPerLevel,
+      hasGroundLevel: rackPreset.hasGroundLevel,
+    },
+    {
+      id: 'floor-f1',
+      label: 'Floor Lane F1',
+      kind: 'floor-bay',
+      position: { x: -2.0, y: 0, z: 1.6 },
+      dimensions: { ...floorBayPreset.dimensions },
+      rotationDeg: 0,
+      shelfLevels: floorBayPreset.shelfLevels,
+      slotsPerLevel: floorBayPreset.slotsPerLevel,
+      hasGroundLevel: floorBayPreset.hasGroundLevel,
+    },
+    {
+      id: 'pallet-p1',
+      label: 'Euro Pallet P1',
+      kind: 'pallet',
+      position: { x: 2.0, y: 0, z: 1.6 },
+      dimensions: { ...palletPreset.dimensions },
+      rotationDeg: 0,
+      shelfLevels: palletPreset.shelfLevels,
+      slotsPerLevel: palletPreset.slotsPerLevel,
+      hasGroundLevel: palletPreset.hasGroundLevel,
     },
   ];
 
@@ -148,20 +241,32 @@ export function createStarterState(): RoomWorkspace {
     {
       id: 'item-winter-box',
       sku: 'BOX-WINTER',
-      name: 'Winter Gear Tote',
+      name: 'Winter Gear Pallets',
       quantity: 3,
       unitId: 'rack-a1',
       shelfLevel: 1,
+      palletSlot: 1,
       checkedInAtIso: '2026-12-14T10:00:00Z',
     },
     {
       id: 'item-cordless-drill',
       sku: 'TOOL-DRILL',
-      name: 'Cordless Drill Kit',
+      name: 'Power Tool Pallet',
       quantity: 2,
-      unitId: 'rack-b1',
+      unitId: 'rack-a1',
       shelfLevel: 2,
+      palletSlot: 2,
       checkedInAtIso: '2026-12-14T10:05:00Z',
+    },
+    {
+      id: 'item-staging-crates',
+      sku: 'EUR-STAGE-01',
+      name: 'Inbound Euro Staging',
+      quantity: 4,
+      unitId: 'floor-f1',
+      shelfLevel: 1,
+      palletSlot: 2,
+      checkedInAtIso: '2026-12-14T10:10:00Z',
     },
   ];
 
@@ -177,7 +282,7 @@ export function snapToGrid(value: number, stepMeters: number): number {
   if (stepMeters <= 0) {
     return value;
   }
-  const snapped = Math.round(value / stepMeters) * stepMeters;
+  const snapped = Math.round(Math.round(value / stepMeters) * stepMeters * 1e6) / 1e6;
   return snapped === 0 ? 0 : snapped;
 }
 
@@ -337,6 +442,8 @@ export function findFirstValidPlacement(
           dimensions: { ...preset.dimensions },
           rotationDeg,
           shelfLevels: preset.shelfLevels,
+          slotsPerLevel: preset.slotsPerLevel,
+          hasGroundLevel: preset.hasGroundLevel,
         };
         if (canPlaceUnit(candidate, existingUnits, room).ok) {
           return candidate;
@@ -356,23 +463,30 @@ export function checkInItem(
     throw new Error('Check-in quantity must be greater than zero.');
   }
 
+  const slot = incoming.palletSlot ?? 1;
   const timestamp = incoming.checkedInAtIso ?? new Date().toISOString();
   const existingIdx = inventory.findIndex(
     (item) =>
       item.sku === incoming.sku &&
       item.unitId === incoming.unitId &&
-      item.shelfLevel === incoming.shelfLevel
+      item.shelfLevel === incoming.shelfLevel &&
+      (item.palletSlot ?? 1) === slot
   );
 
   if (existingIdx >= 0) {
     return inventory.map((item, idx) =>
       idx === existingIdx
-        ? { ...item, quantity: item.quantity + incoming.quantity, checkedInAtIso: timestamp }
+        ? {
+            ...item,
+            quantity: item.quantity + incoming.quantity,
+            palletSlot: slot,
+            checkedInAtIso: timestamp,
+          }
         : item
     );
   }
 
-  return [...inventory, { ...incoming, checkedInAtIso: timestamp }];
+  return [...inventory, { ...incoming, palletSlot: slot, checkedInAtIso: timestamp }];
 }
 
 export function fulfillOrderOut(
@@ -467,10 +581,11 @@ export function getHighlightedSlotsForOrder(
   for (const line of order.lines) {
     const item = inventory.find((entry) => entry.id === line.itemId);
     if (!item) continue;
-    const key = `${item.unitId}:${item.shelfLevel}`;
+    const palletSlot = item.palletSlot ?? 1;
+    const key = `${item.unitId}:${item.shelfLevel}:${palletSlot}`;
     if (seen.has(key)) continue;
     seen.add(key);
-    slots.push({ unitId: item.unitId, shelfLevel: item.shelfLevel });
+    slots.push({ unitId: item.unitId, shelfLevel: item.shelfLevel, palletSlot });
   }
 
   return slots;

@@ -3,13 +3,12 @@ import { useEffect, useMemo, useState } from 'react';
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 
-import type { StorageUnitKind } from '@/domain/storage';
-
-export type StorageModelKey = StorageUnitKind | 'tote';
+export type StorageModelKey = 'rack' | 'floor-bay' | 'pallet' | 'shelf' | 'bin' | 'tote';
 
 /* eslint-disable @typescript-eslint/no-require-imports */
 const MODEL_MODULES: Record<StorageModelKey, unknown> = {
   rack: require('@/assets/models/rack.glb'),
+  'floor-bay': require('@/assets/models/floor-bay.glb'),
   shelf: require('@/assets/models/shelf.glb'),
   pallet: require('@/assets/models/pallet.glb'),
   bin: require('@/assets/models/bin.glb'),

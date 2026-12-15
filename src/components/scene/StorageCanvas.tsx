@@ -12,14 +12,14 @@ import {
 } from '@/domain/storage';
 import { OrbitCameraRig } from './OrbitCameraRig';
 import { RoomEnvironment } from './RoomEnvironment';
-import { StorageUnitMesh } from './StorageUnitMesh';
+import { type SlotHighlight, StorageUnitMesh } from './StorageUnitMesh';
 
 export type StorageCanvasProps = {
   room: StorageRoom;
   units: StorageUnit[];
   inventory: InventoryItem[];
   selectedUnitId: string | null;
-  highlightedSlots: { unitId: string; shelfLevel: number }[];
+  highlightedSlots: { unitId: string; shelfLevel: number; palletSlot?: number }[];
   onSelectUnit: (unitId: string | null) => void;
   onMoveUnit?: (unitId: string, targetX: number, targetZ: number) => boolean;
 };
@@ -44,7 +44,7 @@ const MIN_POLAR = 0.25;
 const MAX_POLAR = 1.45;
 const MIN_RADIUS = 2.5;
 const EMPTY_ITEMS: InventoryItem[] = [];
-const EMPTY_LEVELS: number[] = [];
+const EMPTY_HIGHLIGHTS: SlotHighlight[] = [];
 const NOOP_RAYCAST = () => {};
 
 function useIsClientMounted(): boolean {
@@ -64,7 +64,7 @@ function getDefaultCamera(room: StorageRoom): CameraState {
   return {
     azimuth: 0.72,
     polar: 1.05,
-    radius: Math.max(room.widthMeters, room.depthMeters) * 1.45,
+    radius: Math.max(room.widthMeters, room.depthMeters) * 1.35,
   };
 }
 
@@ -154,7 +154,7 @@ export function StorageCanvas({
   }, []);
 
   const maxRadius = Math.max(room.widthMeters, room.depthMeters) * 3.5;
-  const defaultRadius = Math.max(room.widthMeters, room.depthMeters) * 1.45;
+  const defaultRadius = Math.max(room.widthMeters, room.depthMeters) * 1.35;
   const targetY = Math.max(0.6, room.heightMeters * 0.35);
 
   const itemsByUnitId = useMemo(() => {
@@ -171,15 +171,20 @@ export function StorageCanvas({
   }, [inventory]);
 
   const highlightedByUnitId = useMemo(() => {
-    const map = new Map<string, number[]>();
+    const map = new Map<string, SlotHighlight[]>();
     for (const slot of highlightedSlots) {
+      const palletSlot = slot.palletSlot ?? 1;
       const list = map.get(slot.unitId);
       if (list) {
-        if (!list.includes(slot.shelfLevel)) {
-          list.push(slot.shelfLevel);
+        if (
+          !list.some(
+            (entry) => entry.shelfLevel === slot.shelfLevel && entry.palletSlot === palletSlot
+          )
+        ) {
+          list.push({ shelfLevel: slot.shelfLevel, palletSlot });
         }
       } else {
-        map.set(slot.unitId, [slot.shelfLevel]);
+        map.set(slot.unitId, [{ shelfLevel: slot.shelfLevel, palletSlot }]);
       }
     }
     return map;
@@ -277,7 +282,7 @@ export function StorageCanvas({
         <View style={styles.canvasFill}>
           <Canvas
             style={styles.canvasElement}
-            camera={{ fov: 45, near: 0.1, far: 100, position: [5.5, 5.2, 6.2] }}
+            camera={{ fov: 45, near: 0.1, far: 150, position: [8, 7.5, 9] }}
             dpr={[1, 2]}
             onPointerMissed={() => {
               if (!dragPreviewRef.current) {
@@ -299,7 +304,7 @@ export function StorageCanvas({
                 unit={unit}
                 items={itemsByUnitId.get(unit.id) ?? EMPTY_ITEMS}
                 selected={unit.id === selectedUnitId}
-                highlightedShelfLevels={highlightedByUnitId.get(unit.id) ?? EMPTY_LEVELS}
+                highlightedSlots={highlightedByUnitId.get(unit.id) ?? EMPTY_HIGHLIGHTS}
                 onSelect={onSelectUnit}
                 useGlbModels={useGlbModels}
                 isDragging={dragPreview?.unitId === unit.id}

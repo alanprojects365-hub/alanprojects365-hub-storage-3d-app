@@ -13,6 +13,7 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { BottomTabInset, Colors, Spacing } from '@/constants/theme';
+import { formatSlotAddress } from '@/domain/storage';
 import { useStorageStore } from '@/store/use-storage-store';
 
 const SIMULATED_QR_PAYLOAD = 'QR-CAMP-09|Camping Tent Bag';
@@ -49,6 +50,7 @@ export default function CheckInScreen() {
     syncedSelectedId: string | null;
   } | null>(null);
   const [shelfLevel, setShelfLevel] = useState<number>(1);
+  const [palletSlot, setPalletSlot] = useState<number>(1);
   const [scannerOpen, setScannerOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
@@ -75,14 +77,12 @@ export default function CheckInScreen() {
 
   const targetUnitId = targetUnit?.id ?? '';
   const maxShelfLevels = targetUnit?.shelfLevels ?? 1;
+  const maxSlotsPerLevel = targetUnit?.slotsPerLevel ?? 1;
   const clampedShelfLevel = Math.min(Math.max(1, shelfLevel), maxShelfLevels);
+  const clampedPalletSlot = Math.min(Math.max(1, palletSlot), maxSlotsPerLevel);
 
-  const unitLabelById = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const unit of units) {
-      map.set(unit.id, unit.label);
-    }
-    return map;
+  const unitById = useMemo(() => {
+    return new Map(units.map((unit) => [unit.id, unit]));
   }, [units]);
 
   const filteredInventory = useMemo(() => {
@@ -111,9 +111,10 @@ export default function CheckInScreen() {
   const errorBorder = isDark ? '#EF4444' : '#DC2626';
   const errorText = isDark ? '#FCA5A5' : '#991B1B';
 
-  const handleSelectUnit = (unitId: string, nextLevels: number) => {
+  const handleSelectUnit = (unitId: string, nextLevels: number, nextSlots: number) => {
     setUnitOverride({ unitId, syncedSelectedId: selectedUnitId });
     setShelfLevel((prev) => Math.min(Math.max(1, prev), nextLevels));
+    setPalletSlot((prev) => Math.min(Math.max(1, prev), nextSlots));
     if (lastError) {
       clearError();
     }
@@ -180,15 +181,16 @@ export default function CheckInScreen() {
       quantity: parsedQty,
       unitId: targetUnitId,
       shelfLevel: clampedShelfLevel,
+      palletSlot: clampedPalletSlot,
     });
 
     if (ok) {
-      const unitLabel = targetUnit?.label ?? targetUnitId;
+      const slotAddress = formatSlotAddress(targetUnit, clampedShelfLevel, clampedPalletSlot);
       setSku('');
       setName('');
       setQtyText('1');
       setSuccessMessage(
-        `Checked in ${parsedQty}× ${submittedName} (${submittedSku}) to ${unitLabel} · Level ${clampedShelfLevel}.`
+        `Checked in ${parsedQty}× ${submittedName} (${submittedSku}) to ${slotAddress}.`
       );
     }
   };
@@ -433,7 +435,7 @@ export default function CheckInScreen() {
                       <Pressable
                         key={unit.id}
                         testID={`unit-chip-${unit.id}`}
-                        onPress={() => handleSelectUnit(unit.id, unit.shelfLevels)}
+                        onPress={() => handleSelectUnit(unit.id, unit.shelfLevels, unit.slotsPerLevel)}
                         style={({ pressed }) => [
                           styles.chip,
                           {
@@ -487,7 +489,46 @@ export default function CheckInScreen() {
                               { color: selected ? '#FFFFFF' : colors.text },
                             ]}
                           >
-                            L{level}
+                            {level === 1 && targetUnit.hasGroundLevel ? 'Ground' : `L${level}`}
+                          </Text>
+                        </Pressable>
+                      );
+                    }
+                  )}
+                </View>
+              </View>
+            ) : null}
+
+            {targetUnit && maxSlotsPerLevel > 1 ? (
+              <View style={styles.fieldGroup}>
+                <Text style={[styles.label, { color: colors.text }]}>
+                  Parallel Pallet Slot (1–{maxSlotsPerLevel})
+                </Text>
+                <View style={styles.chipWrap}>
+                  {Array.from({ length: maxSlotsPerLevel }, (_, index) => index + 1).map(
+                    (slot) => {
+                      const selected = slot === clampedPalletSlot;
+                      return (
+                        <Pressable
+                          key={slot}
+                          testID={`slot-chip-${slot}`}
+                          onPress={() => setPalletSlot(slot)}
+                          style={({ pressed }) => [
+                            styles.chip,
+                            {
+                              backgroundColor: selected ? accentColor : inputBg,
+                              borderColor: selected ? accentColor : borderColor,
+                              opacity: pressed ? 0.85 : 1,
+                            },
+                          ]}
+                        >
+                          <Text
+                            style={[
+                              styles.chipText,
+                              { color: selected ? '#FFFFFF' : colors.text },
+                            ]}
+                          >
+                            Slot {slot}
                           </Text>
                         </Pressable>
                       );
@@ -551,7 +592,8 @@ export default function CheckInScreen() {
             ) : (
               <View style={styles.list}>
                 {filteredInventory.map((item) => {
-                  const unitLabel = unitLabelById.get(item.unitId) ?? item.unitId;
+                  const unit = unitById.get(item.unitId);
+                  const slotAddress = formatSlotAddress(unit, item.shelfLevel, item.palletSlot ?? 1);
                   return (
                     <View
                       key={item.id}
@@ -581,7 +623,7 @@ export default function CheckInScreen() {
                             ]}
                           >
                             <Text style={[styles.locationText, { color: accentColor }]}>
-                              {unitLabel} · Level {item.shelfLevel}
+                              {slotAddress}
                             </Text>
                           </View>
                         </View>

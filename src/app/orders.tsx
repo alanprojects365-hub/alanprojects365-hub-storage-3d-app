@@ -12,6 +12,7 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { BottomTabInset, Colors, Spacing } from '@/constants/theme';
+import { formatSlotAddress } from '@/domain/storage';
 import { useStorageStore } from '@/store/use-storage-store';
 
 type ItemMetaSnapshot = {
@@ -19,6 +20,7 @@ type ItemMetaSnapshot = {
   name: string;
   unitId: string;
   shelfLevel: number;
+  palletSlot?: number;
 };
 
 export default function OrdersScreen() {
@@ -52,18 +54,15 @@ export default function OrdersScreen() {
           name: item.name,
           unitId: item.unitId,
           shelfLevel: item.shelfLevel,
+          palletSlot: item.palletSlot ?? 1,
         };
       }
       return next;
     });
   };
 
-  const unitLabelById = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const unit of units) {
-      map.set(unit.id, unit.label);
-    }
-    return map;
+  const unitById = useMemo(() => {
+    return new Map(units.map((unit) => [unit.id, unit]));
   }, [units]);
 
   const inventoryById = useMemo(() => {
@@ -165,11 +164,11 @@ export default function OrdersScreen() {
         location: 'Location unavailable',
       };
     }
-    const unitLabel = unitLabelById.get(meta.unitId) ?? meta.unitId;
+    const unit = unitById.get(meta.unitId);
     return {
       name: meta.name,
       sku: meta.sku,
-      location: `${unitLabel} · Level ${meta.shelfLevel}`,
+      location: formatSlotAddress(unit, meta.shelfLevel, meta.palletSlot ?? 1),
     };
   };
 
@@ -270,7 +269,8 @@ export default function OrdersScreen() {
                 <View style={styles.list}>
                   {availableInventory.map((item) => {
                     const selectedQty = Math.min(pickQuantities[item.id] ?? 0, item.quantity);
-                    const unitLabel = unitLabelById.get(item.unitId) ?? item.unitId;
+                    const unit = unitById.get(item.unitId);
+                    const location = formatSlotAddress(unit, item.shelfLevel, item.palletSlot ?? 1);
                     return (
                       <View
                         key={item.id}
@@ -282,7 +282,7 @@ export default function OrdersScreen() {
                         <View style={styles.pickInfo}>
                           <Text style={[styles.itemName, { color: colors.text }]}>{item.name}</Text>
                           <Text style={[styles.itemMeta, { color: colors.textSecondary }]}>
-                            {item.sku} · {item.quantity} in stock · {unitLabel} · L{item.shelfLevel}
+                            {item.sku} · {item.quantity} in stock · {location}
                           </Text>
                         </View>
 
@@ -518,10 +518,15 @@ export default function OrdersScreen() {
                             key={line.itemId}
                             style={[styles.orderLineRow, { borderColor }]}
                           >
-                            <Text style={[styles.lineTitle, { color: colors.text }]}>
-                              {info.name}{' '}
-                              <Text style={{ color: colors.textSecondary }}>({info.sku})</Text>
-                            </Text>
+                            <View style={styles.orderLineMain}>
+                              <Text style={[styles.lineTitle, { color: colors.text }]}>
+                                {info.name}{' '}
+                                <Text style={{ color: colors.textSecondary }}>({info.sku})</Text>
+                              </Text>
+                              <Text style={[styles.locationHint, { color: accentColor }]}>
+                                {info.location}
+                              </Text>
+                            </View>
                             <Text style={[styles.lineQty, { color: successText }]}>
                               Picked ×{line.quantityPicked}
                             </Text>

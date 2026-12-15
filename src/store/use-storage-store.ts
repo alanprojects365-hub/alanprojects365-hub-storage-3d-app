@@ -3,6 +3,7 @@ import { create } from 'zustand';
 import { createJSONStorage, persist, type StateStorage } from 'zustand/middleware';
 import {
   checkInItem,
+  createDefaultRoom,
   createOrderOut,
   createRoomWorkspace,
   createStarterState,
@@ -59,6 +60,7 @@ export type CheckInInput = {
   quantity: number;
   unitId: string;
   shelfLevel: number;
+  palletSlot?: number;
 };
 
 export type RoomDimensionsPatch = Partial<
@@ -178,6 +180,32 @@ function getErrorMessage(error: unknown, fallback: string): string {
   return error instanceof Error ? error.message : fallback;
 }
 
+function normalizeWorkspaceForV3(
+  workspace: Partial<RoomWorkspace>,
+  fallbackRoom: StorageRoom
+): RoomWorkspace {
+  const rawUnits = Array.isArray(workspace.units) ? workspace.units : [];
+  const rawInventory = Array.isArray(workspace.inventory) ? workspace.inventory : [];
+  const rawOrders = Array.isArray(workspace.orders) ? workspace.orders : [];
+
+  return {
+    room: workspace.room ?? fallbackRoom,
+    units: rawUnits.map((unit) => {
+      const preset = UNIT_PRESETS[unit.kind] ?? UNIT_PRESETS.rack;
+      return {
+        ...unit,
+        slotsPerLevel: unit.slotsPerLevel ?? preset.slotsPerLevel,
+        hasGroundLevel: unit.hasGroundLevel ?? preset.hasGroundLevel,
+      };
+    }),
+    inventory: rawInventory.map((item) => ({
+      ...item,
+      palletSlot: item.palletSlot ?? 1,
+    })),
+    orders: rawOrders,
+  };
+}
+
 function migratePersistedStorageState(
   persistedState: unknown,
   version: number
@@ -195,23 +223,28 @@ function migratePersistedStorageState(
   const candidate = persistedState as Partial<PersistedStorageState>;
 
   if (version >= 2 && Array.isArray(candidate.rooms) && candidate.rooms.length > 0) {
+    const rooms =
+      version < 3
+        ? candidate.rooms.map((entry) => normalizeWorkspaceForV3(entry, fallback.room))
+        : candidate.rooms;
     const active =
-      candidate.rooms.find((entry) => entry.room.id === candidate.activeRoomId) ??
-      candidate.rooms[0];
+      rooms.find((entry) => entry.room.id === candidate.activeRoomId) ?? rooms[0];
     return {
-      rooms: candidate.rooms,
+      rooms,
       activeRoomId: active.room.id,
       ...syncActiveWorkspaceFields(active),
     };
   }
 
-  const room = candidate.room ?? fallback.room;
-  const workspace: RoomWorkspace = {
-    room,
-    units: Array.isArray(candidate.units) ? candidate.units : fallback.units,
-    inventory: Array.isArray(candidate.inventory) ? candidate.inventory : fallback.inventory,
-    orders: Array.isArray(candidate.orders) ? candidate.orders : fallback.orders,
-  };
+  const workspace = normalizeWorkspaceForV3(
+    {
+      room: candidate.room,
+      units: Array.isArray(candidate.units) ? candidate.units : fallback.units,
+      inventory: Array.isArray(candidate.inventory) ? candidate.inventory : fallback.inventory,
+      orders: Array.isArray(candidate.orders) ? candidate.orders : fallback.orders,
+    },
+    fallback.room
+  );
 
   return {
     rooms: [workspace],
@@ -326,12 +359,19 @@ export const useStorageStore = create<StorageStoreState>()(
             return null;
           }
 
+          const defaultRoom = createDefaultRoom();
           const widthMeters =
-            dimensions?.widthMeters !== undefined ? Math.max(2, dimensions.widthMeters) : 6;
+            dimensions?.widthMeters !== undefined
+              ? Math.max(2, dimensions.widthMeters)
+              : defaultRoom.widthMeters;
           const depthMeters =
-            dimensions?.depthMeters !== undefined ? Math.max(2, dimensions.depthMeters) : 4;
+            dimensions?.depthMeters !== undefined
+              ? Math.max(2, dimensions.depthMeters)
+              : defaultRoom.depthMeters;
           const heightMeters =
-            dimensions?.heightMeters !== undefined ? Math.max(2, dimensions.heightMeters) : 3;
+            dimensions?.heightMeters !== undefined
+              ? Math.max(2, dimensions.heightMeters)
+              : defaultRoom.heightMeters;
 
           if (
             !Number.isFinite(widthMeters) ||
@@ -580,6 +620,16 @@ export const useStorageStore = create<StorageStoreState>()(
             return false;
           }
 
+          const maxSlots =
+            targetUnit.slotsPerLevel ?? UNIT_PRESETS[targetUnit.kind].slotsPerLevel;
+          const palletSlot = input.palletSlot ?? 1;
+          if (!Number.isInteger(palletSlot) || palletSlot < 1 || palletSlot > maxSlots) {
+            set({
+              lastError: `Pallet slot must be between 1 and ${maxSlots} for "${targetUnit.label}".`,
+            });
+            return false;
+          }
+
           const sku = input.sku.trim();
           const name = input.name.trim();
           if (!sku || !name) {
@@ -595,6 +645,7 @@ export const useStorageStore = create<StorageStoreState>()(
               quantity: input.quantity,
               unitId: input.unitId,
               shelfLevel: input.shelfLevel,
+              palletSlot,
             });
             updateActiveWorkspace(
               (workspace) => ({
@@ -711,7 +762,7 @@ export const useStorageStore = create<StorageStoreState>()(
     },
     {
       name: 'storage-3d-app-state',
-      version: 2,
+      version: 3,
       storage: createJSONStorage(() => ssrSafeStorage),
       migrate: migratePersistedStorageState,
       partialize: (state): PersistedStorageState => ({
