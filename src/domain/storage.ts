@@ -54,11 +54,97 @@ export type StorageOrder = {
   createdAtIso: string;
 };
 
+export type HighlightedSlot = {
+  unitId: string;
+  shelfLevel: number;
+};
+
+export const UNIT_PRESETS: Record<
+  StorageUnitKind,
+  { labelPrefix: string; dimensions: Vec3; shelfLevels: number; color: string }
+> = {
+  rack: { labelPrefix: 'Rack', dimensions: { x: 2, y: 2.2, z: 0.8 }, shelfLevels: 4, color: '#3B82F6' },
+  shelf: { labelPrefix: 'Shelf', dimensions: { x: 1.4, y: 1.8, z: 0.6 }, shelfLevels: 3, color: '#10B981' },
+  pallet: { labelPrefix: 'Pallet', dimensions: { x: 1.2, y: 0.4, z: 1.0 }, shelfLevels: 1, color: '#D97706' },
+  bin: { labelPrefix: 'Bin', dimensions: { x: 0.8, y: 0.7, z: 0.8 }, shelfLevels: 1, color: '#8B5CF6' },
+};
+
+export function createDefaultRoom(): StorageRoom {
+  return {
+    id: 'room-main',
+    name: 'Main Storage Room',
+    widthMeters: 6,
+    depthMeters: 4,
+    heightMeters: 3,
+    gridStepMeters: 0.5,
+  };
+}
+
+export function createStarterState(): {
+  room: StorageRoom;
+  units: StorageUnit[];
+  inventory: InventoryItem[];
+  orders: StorageOrder[];
+} {
+  const room = createDefaultRoom();
+  const rackPreset = UNIT_PRESETS.rack;
+
+  const units: StorageUnit[] = [
+    {
+      id: 'rack-a1',
+      label: 'Rack A1',
+      kind: 'rack',
+      position: { x: -1.5, y: 0, z: -1 },
+      dimensions: { ...rackPreset.dimensions },
+      rotationDeg: 0,
+      shelfLevels: rackPreset.shelfLevels,
+    },
+    {
+      id: 'rack-b1',
+      label: 'Rack B1',
+      kind: 'rack',
+      position: { x: 1.5, y: 0, z: -1 },
+      dimensions: { ...rackPreset.dimensions },
+      rotationDeg: 0,
+      shelfLevels: rackPreset.shelfLevels,
+    },
+  ];
+
+  const inventory: InventoryItem[] = [
+    {
+      id: 'item-winter-box',
+      sku: 'BOX-WINTER',
+      name: 'Winter Gear Tote',
+      quantity: 3,
+      unitId: 'rack-a1',
+      shelfLevel: 1,
+      checkedInAtIso: '2026-12-14T10:00:00Z',
+    },
+    {
+      id: 'item-cordless-drill',
+      sku: 'TOOL-DRILL',
+      name: 'Cordless Drill Kit',
+      quantity: 2,
+      unitId: 'rack-b1',
+      shelfLevel: 2,
+      checkedInAtIso: '2026-12-14T10:05:00Z',
+    },
+  ];
+
+  return {
+    room,
+    units,
+    inventory,
+    orders: [],
+  };
+}
+
 export function snapToGrid(value: number, stepMeters: number): number {
   if (stepMeters <= 0) {
     return value;
   }
-  return Math.round(value / stepMeters) * stepMeters;
+  const snapped = Math.round(value / stepMeters) * stepMeters;
+  return snapped === 0 ? 0 : snapped;
 }
 
 export function getEffectiveFootprint(unit: Pick<StorageUnit, 'dimensions' | 'rotationDeg'>): {
@@ -115,6 +201,89 @@ export function canPlaceUnit(
   }
 
   return { ok: true };
+}
+
+type UnitTransformResult =
+  | { ok: true; unit: StorageUnit }
+  | { ok: false; reason: 'out_of_bounds' | 'collision'; collidingUnitId?: string };
+
+function validateUnitTransform(
+  candidate: StorageUnit,
+  existingUnits: StorageUnit[],
+  room: StorageRoom
+): UnitTransformResult {
+  const placement = canPlaceUnit(candidate, existingUnits, room);
+  if (!placement.ok) {
+    return placement;
+  }
+  return { ok: true, unit: candidate };
+}
+
+export function rotateUnit90(
+  unit: StorageUnit,
+  existingUnits: StorageUnit[],
+  room: StorageRoom
+): UnitTransformResult {
+  const nextRotation = ((unit.rotationDeg + 90) % 360) as StorageUnit['rotationDeg'];
+  return validateUnitTransform({ ...unit, rotationDeg: nextRotation }, existingUnits, room);
+}
+
+export function moveUnitByDelta(
+  unit: StorageUnit,
+  dx: number,
+  dz: number,
+  existingUnits: StorageUnit[],
+  room: StorageRoom
+): UnitTransformResult {
+  const candidate: StorageUnit = {
+    ...unit,
+    position: {
+      ...unit.position,
+      x: snapToGrid(unit.position.x + dx, room.gridStepMeters),
+      z: snapToGrid(unit.position.z + dz, room.gridStepMeters),
+    },
+  };
+  return validateUnitTransform(candidate, existingUnits, room);
+}
+
+export function findFirstValidPlacement(
+  kind: StorageUnitKind,
+  existingUnits: StorageUnit[],
+  room: StorageRoom,
+  id: string,
+  label: string
+): StorageUnit | null {
+  const preset = UNIT_PRESETS[kind];
+  const step = room.gridStepMeters > 0 ? room.gridStepMeters : 0.5;
+  const maxHalfX = room.widthMeters / 2;
+  const maxHalfZ = room.depthMeters / 2;
+  const minIx = Math.ceil(-maxHalfX / step);
+  const maxIx = Math.floor(maxHalfX / step);
+  const minIz = Math.ceil(-maxHalfZ / step);
+  const maxIz = Math.floor(maxHalfZ / step);
+
+  for (const rotationDeg of [0, 90] as const) {
+    for (let iz = minIz; iz <= maxIz; iz++) {
+      const z = snapToGrid(iz * step, step);
+      for (let ix = minIx; ix <= maxIx; ix++) {
+        const x = snapToGrid(ix * step, step);
+        const candidate: StorageUnit = {
+          id,
+          label,
+          kind,
+          position: { x, y: 0, z },
+          dimensions: { ...preset.dimensions },
+          rotationDeg,
+          shelfLevels: preset.shelfLevels,
+        };
+        if (canPlaceUnit(candidate, existingUnits, room).ok) {
+          return candidate;
+        }
+      }
+    }
+  }
+
+  return null;
 }
 
 export function checkInItem(
@@ -178,4 +347,69 @@ export function fulfillOrderOut(
     inventory: nextInventory.filter((item) => item.quantity > 0),
     order: completedOrder,
   };
+}
+
+export function createOrderOut(params: {
+  id: string;
+  reference: string;
+  lines: { itemId: string; quantityRequested: number }[];
+  inventory: InventoryItem[];
+  createdAtIso?: string;
+}): StorageOrder {
+  if (params.lines.length === 0) {
+    throw new Error('Order must include at least one line.');
+  }
+
+  const requestedTotals = new Map<string, number>();
+  for (const line of params.lines) {
+    if (!Number.isFinite(line.quantityRequested) || line.quantityRequested <= 0) {
+      throw new Error(`Invalid requested quantity for item ${line.itemId}.`);
+    }
+    requestedTotals.set(
+      line.itemId,
+      (requestedTotals.get(line.itemId) ?? 0) + line.quantityRequested
+    );
+  }
+
+  for (const [itemId, totalRequested] of requestedTotals.entries()) {
+    const stockItem = params.inventory.find((item) => item.id === itemId);
+    if (!stockItem || stockItem.quantity < totalRequested) {
+      throw new Error(`Insufficient stock for item ${itemId}.`);
+    }
+  }
+
+  return {
+    id: params.id,
+    reference: params.reference,
+    status: 'pending',
+    lines: params.lines.map((line) => ({
+      itemId: line.itemId,
+      quantityRequested: line.quantityRequested,
+      quantityPicked: 0,
+    })),
+    createdAtIso: params.createdAtIso ?? new Date().toISOString(),
+  };
+}
+
+export function getHighlightedSlotsForOrder(
+  order: StorageOrder | undefined,
+  inventory: InventoryItem[]
+): HighlightedSlot[] {
+  if (!order) {
+    return [];
+  }
+
+  const seen = new Set<string>();
+  const slots: HighlightedSlot[] = [];
+
+  for (const line of order.lines) {
+    const item = inventory.find((entry) => entry.id === line.itemId);
+    if (!item) continue;
+    const key = `${item.unitId}:${item.shelfLevel}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    slots.push({ unitId: item.unitId, shelfLevel: item.shelfLevel });
+  }
+
+  return slots;
 }

@@ -2,10 +2,18 @@ import { describe, expect, it } from 'vitest';
 import {
   canPlaceUnit,
   checkInItem,
+  createDefaultRoom,
+  createOrderOut,
+  createStarterState,
+  findFirstValidPlacement,
   fulfillOrderOut,
   getEffectiveFootprint,
+  getHighlightedSlotsForOrder,
   isUnitWithinRoom,
+  moveUnitByDelta,
+  rotateUnit90,
   snapToGrid,
+  UNIT_PRESETS,
   unitsOverlap,
   type InventoryItem,
   type StorageOrder,
@@ -261,5 +269,242 @@ describe('inventory check-in and order-out domain', () => {
       lines: [{ itemId: 'item-1', quantityRequested: 0, quantityPicked: 0 }],
     };
     expect(() => fulfillOrderOut(inventory, zeroQtyOrder)).toThrow(/invalid requested quantity/i);
+  });
+});
+
+describe('extended storage presets, placement helpers, and order-out helpers', () => {
+  it('provides expected presets, default room, and valid starter state', () => {
+    expect(UNIT_PRESETS.rack).toEqual({
+      labelPrefix: 'Rack',
+      dimensions: { x: 2, y: 2.2, z: 0.8 },
+      shelfLevels: 4,
+      color: '#3B82F6',
+    });
+    expect(UNIT_PRESETS.shelf.shelfLevels).toBe(3);
+    expect(UNIT_PRESETS.pallet.color).toBe('#D97706');
+    expect(UNIT_PRESETS.bin.color).toBe('#8B5CF6');
+
+    const defaultRoom = createDefaultRoom();
+    expect(defaultRoom).toEqual({
+      id: 'room-main',
+      name: 'Main Storage Room',
+      widthMeters: 6,
+      depthMeters: 4,
+      heightMeters: 3,
+      gridStepMeters: 0.5,
+    });
+
+    const starter = createStarterState();
+    expect(starter.units).toHaveLength(2);
+    expect(starter.units[0].label).toBe('Rack A1');
+    expect(starter.units[0].position).toEqual({ x: -1.5, y: 0, z: -1 });
+    expect(starter.units[1].label).toBe('Rack B1');
+    expect(starter.units[1].position).toEqual({ x: 1.5, y: 0, z: -1 });
+    for (const unit of starter.units) {
+      expect(canPlaceUnit(unit, starter.units, starter.room)).toEqual({ ok: true });
+    }
+    expect(starter.inventory).toHaveLength(2);
+    expect(starter.inventory[0]).toMatchObject({
+      sku: 'BOX-WINTER',
+      quantity: 3,
+      unitId: 'rack-a1',
+      shelfLevel: 1,
+    });
+    expect(starter.inventory[1]).toMatchObject({
+      sku: 'TOOL-DRILL',
+      quantity: 2,
+      unitId: 'rack-b1',
+      shelfLevel: 2,
+    });
+    expect(starter.orders).toEqual([]);
+  });
+
+  it('rotates a unit in 90-degree increments and rejects out-of-bounds or colliding rotations', () => {
+    const centerRack: StorageUnit = {
+      ...rackA,
+      position: { x: 0, y: 0, z: 0 },
+    };
+    const r1 = rotateUnit90(centerRack, [centerRack], sampleRoom);
+    expect(r1.ok).toBe(true);
+    if (!r1.ok) return;
+    expect(r1.unit.rotationDeg).toBe(90);
+
+    const r2 = rotateUnit90(r1.unit, [r1.unit], sampleRoom);
+    expect(r2.ok).toBe(true);
+    if (!r2.ok) return;
+    expect(r2.unit.rotationDeg).toBe(180);
+
+    const wallRack: StorageUnit = {
+      ...rackA,
+      id: 'rack-wall',
+      position: { x: 0, y: 0, z: 1.5 },
+      rotationDeg: 0,
+    };
+    expect(rotateUnit90(wallRack, [wallRack], sampleRoom)).toEqual({
+      ok: false,
+      reason: 'out_of_bounds',
+    });
+
+    const blocker: StorageUnit = {
+      ...rackA,
+      id: 'rack-blocker',
+      position: { x: 0, y: 0, z: 1 },
+      rotationDeg: 0,
+    };
+    expect(rotateUnit90(centerRack, [centerRack, blocker], sampleRoom)).toEqual({
+      ok: false,
+      reason: 'collision',
+      collidingUnitId: 'rack-blocker',
+    });
+  });
+
+  it('moves a unit by delta snapped to grid and detects bounds/collisions', () => {
+    const moved = moveUnitByDelta(rackA, 0.4, 0.6, [rackA], sampleRoom);
+    expect(moved.ok).toBe(true);
+    if (!moved.ok) return;
+    expect(moved.unit.position).toEqual({ x: -0.5, y: 0, z: 0.5 });
+
+    const outOfBounds = moveUnitByDelta(rackA, -2, 0, [rackA], sampleRoom);
+    expect(outOfBounds).toEqual({ ok: false, reason: 'out_of_bounds' });
+
+    const neighbor: StorageUnit = {
+      ...rackA,
+      id: 'rack-neighbor',
+      position: { x: 1.5, y: 0, z: 0 },
+    };
+    const collided = moveUnitByDelta(rackA, 1.5, 0, [rackA, neighbor], sampleRoom);
+    expect(collided).toEqual({
+      ok: false,
+      reason: 'collision',
+      collidingUnitId: 'rack-neighbor',
+    });
+  });
+
+  it('finds first valid placement using 0 deg then 90 deg and returns null when room is full', () => {
+    const starter = createStarterState();
+    const placed = findFirstValidPlacement('rack', starter.units, starter.room, 'rack-3', 'Rack 3');
+    expect(placed).not.toBeNull();
+    expect(placed?.rotationDeg).toBe(0);
+    expect(canPlaceUnit(placed!, starter.units, starter.room)).toEqual({ ok: true });
+
+    // Narrow room (1m x 2.5m): rack (2m x 0.8m) only fits rotated 90 degrees
+    const narrowRoom: StorageRoom = {
+      id: 'narrow',
+      name: 'Narrow',
+      widthMeters: 1,
+      depthMeters: 2.5,
+      heightMeters: 3,
+      gridStepMeters: 0.5,
+    };
+    const rotatedPlaced = findFirstValidPlacement('rack', [], narrowRoom, 'rack-n', 'Rack N');
+    expect(rotatedPlaced).not.toBeNull();
+    expect(rotatedPlaced?.rotationDeg).toBe(90);
+
+    // Tiny room (0.5m x 0.5m): even smallest bin (0.8m x 0.8m) cannot fit
+    const tinyRoom: StorageRoom = {
+      id: 'tiny',
+      name: 'Tiny',
+      widthMeters: 0.5,
+      depthMeters: 0.5,
+      heightMeters: 3,
+      gridStepMeters: 0.5,
+    };
+    expect(findFirstValidPlacement('bin', [], tinyRoom, 'bin-1', 'Bin 1')).toBeNull();
+  });
+
+  it('creates validated order-out records and computes unique highlighted shelf slots', () => {
+    const inventory: InventoryItem[] = [
+      {
+        id: 'item-1',
+        sku: 'BOX-WINTER',
+        name: 'Winter Gear Tote',
+        quantity: 3,
+        unitId: 'rack-a1',
+        shelfLevel: 1,
+        checkedInAtIso: '2026-12-14T10:00:00Z',
+      },
+      {
+        id: 'item-2',
+        sku: 'BOX-SUMMER',
+        name: 'Summer Gear Tote',
+        quantity: 2,
+        unitId: 'rack-a1',
+        shelfLevel: 1,
+        checkedInAtIso: '2026-12-14T10:00:00Z',
+      },
+      {
+        id: 'item-3',
+        sku: 'TOOL-DRILL',
+        name: 'Cordless Drill Kit',
+        quantity: 2,
+        unitId: 'rack-b1',
+        shelfLevel: 2,
+        checkedInAtIso: '2026-12-14T10:00:00Z',
+      },
+    ];
+
+    const order = createOrderOut({
+      id: 'ord-1',
+      reference: 'OUT-001',
+      lines: [
+        { itemId: 'item-1', quantityRequested: 2 },
+        { itemId: 'item-2', quantityRequested: 1 },
+        { itemId: 'item-3', quantityRequested: 1 },
+      ],
+      inventory,
+      createdAtIso: '2026-12-14T12:00:00Z',
+    });
+
+    expect(order).toEqual({
+      id: 'ord-1',
+      reference: 'OUT-001',
+      status: 'pending',
+      lines: [
+        { itemId: 'item-1', quantityRequested: 2, quantityPicked: 0 },
+        { itemId: 'item-2', quantityRequested: 1, quantityPicked: 0 },
+        { itemId: 'item-3', quantityRequested: 1, quantityPicked: 0 },
+      ],
+      createdAtIso: '2026-12-14T12:00:00Z',
+    });
+
+    expect(getHighlightedSlotsForOrder(undefined, inventory)).toEqual([]);
+    expect(getHighlightedSlotsForOrder(order, inventory)).toEqual([
+      { unitId: 'rack-a1', shelfLevel: 1 },
+      { unitId: 'rack-b1', shelfLevel: 2 },
+    ]);
+
+    expect(() =>
+      createOrderOut({ id: 'bad-1', reference: 'OUT-BAD', lines: [], inventory })
+    ).toThrow(/at least one line/i);
+
+    expect(() =>
+      createOrderOut({
+        id: 'bad-2',
+        reference: 'OUT-BAD',
+        lines: [{ itemId: 'item-1', quantityRequested: 0 }],
+        inventory,
+      })
+    ).toThrow(/invalid requested quantity/i);
+
+    expect(() =>
+      createOrderOut({
+        id: 'bad-3',
+        reference: 'OUT-BAD',
+        lines: [{ itemId: 'item-1', quantityRequested: 4 }],
+        inventory,
+      })
+    ).toThrow(/insufficient stock/i);
+
+    expect(() =>
+      createOrderOut({
+        id: 'bad-4',
+        reference: 'OUT-BAD',
+        lines: [
+          { itemId: 'item-1', quantityRequested: 2 },
+          { itemId: 'item-1', quantityRequested: 2 },
+        ],
+        inventory,
+      })
+    ).toThrow(/insufficient stock/i);
   });
 });
